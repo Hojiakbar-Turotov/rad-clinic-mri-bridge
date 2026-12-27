@@ -130,19 +130,16 @@ class BridgeApp(tk.Tk):
         ttk.Entry(api, textvariable=self.var_api_key, width=48, show="*").grid(row=1, column=1, sticky="w", **pad)
         ttk.Button(api, text="🔑 API kalitni tekshirish", command=self._check_api).grid(row=1, column=2, **pad)
 
-        tg = ttk.LabelFrame(self, text="3. Telegram guruh (DICOM + xulosa, >50 MB avtomatik bo‘linadi)")
+        tg = ttk.LabelFrame(self, text="3. Telegram guruh (Server orqali 2 GB gacha 1 ta yaxlit ZIP + Word .docx)")
         tg.pack(fill="x", padx=10, pady=6)
-        ttk.Label(tg, text="Bot Token:").grid(row=0, column=0, sticky="e", **pad)
-        self.var_tg_token = tk.StringVar(value=str(self.cfg["telegram_bot_token"]))
-        ttk.Entry(tg, textvariable=self.var_tg_token, width=48, show="*").grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(tg, text="Guruh ID:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Label(tg, text="Guruh ID:").grid(row=0, column=0, sticky="e", **pad)
         self.var_tg_group = tk.StringVar(value=str(self.cfg["telegram_group_id"]))
-        ttk.Entry(tg, textvariable=self.var_tg_group, width=28).grid(row=1, column=1, sticky="w", **pad)
-        ttk.Button(tg, text="✈️ Guruhni sinash", command=self._test_tg).grid(row=1, column=2, **pad)
-        ttk.Label(tg, text="Max ZIP qism (MB):").grid(row=2, column=0, sticky="e", **pad)
-        self.var_part_mb = tk.StringVar(value=str(self.cfg["max_tg_part_mb"]))
-        ttk.Entry(tg, textvariable=self.var_part_mb, width=8).grid(row=2, column=1, sticky="w", **pad)
-        ttk.Label(tg, text="(Telegram cloud ≤ 45 MB · Word .docx yuboriladi)").grid(row=2, column=2, sticky="w", **pad)
+        ttk.Entry(tg, textvariable=self.var_tg_group, width=28).grid(row=0, column=1, sticky="w", **pad)
+        ttk.Button(tg, text="✈️ Guruhni sinash", command=self._test_tg).grid(row=0, column=2, **pad)
+        ttk.Label(
+            tg,
+            text="🔒 Bot token lokal kompyuterda saqlanmaydi — fayllar rad-assistant.uz serveri orqali yaxlit yuboriladi.",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", **pad)
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", padx=10, pady=6)
@@ -178,9 +175,9 @@ class BridgeApp(tk.Tk):
                 "organ": self.var_organ.get().strip() or "auto",
                 "rad_api_url": self.var_api_url.get().strip() or "https://rad-assistant.uz",
                 "rad_api_key": self.var_api_key.get().strip(),
-                "telegram_bot_token": self.var_tg_token.get().strip(),
+                "telegram_bot_token": "",
                 "telegram_group_id": self.var_tg_group.get().strip(),
-                "max_tg_part_mb": float(self.var_part_mb.get().strip() or 45),
+                "max_tg_part_mb": 45.0,
             }
         )
         save_cfg(self.cfg)
@@ -197,11 +194,8 @@ class BridgeApp(tk.Tk):
     def _test_tg(self) -> None:
         cfg = self._save_from_ui()
         def _go() -> None:
-            try:
-                send_test_message(cfg["telegram_bot_token"], cfg["telegram_group_id"], telegram_api_base=cfg.get("telegram_api_base", DEFAULT_TG_API_BASE))
-                self._log("✅ Telegram test xabari guruhga yuborildi!")
-            except Exception as exc:
-                self._log(f"❌ Telegram xatosi: {exc}")
+            ok, msg = RadAssistantApiClient(cfg["rad_api_url"], cfg["rad_api_key"]).test_telegram_group(cfg["telegram_group_id"])
+            self._log(msg if ok else f"❌ {msg}")
         threading.Thread(target=_go, daemon=True).start()
 
     def _open_incoming(self) -> None:

@@ -106,7 +106,36 @@ def main() -> int:
         )
         assert res_wait["status"] == "standby_api_key", res_wait
 
-        # 7) Full mocked delivery sends Word (.docx) report + split ZIP parts (NO raw text wall)
+        # 7) Server-relay mode (NO local bot token, 1 upload -> server delivers Word .docx + 1 unsplit ZIP up to 2 GB!)
+        class _FakeRelayClient:
+            def analyze_mri_zip(self, zip_path, **kwargs):
+                assert kwargs.get("telegram_group_id") == "-100999"
+                return {
+                    "organ": "pelvis",
+                    "dicom_index_code": "RAD-RELAY1",
+                    "inference_seconds": 12.1,
+                    "credits_remaining": 18,
+                    "telegram_delivered": True,
+                    "telegram_error": "",
+                    "report_uz": "**XULOSA:** O'tkir patologiya aniqlanmadi.",
+                    "report_ru": "**ЗАКЛЮЧЕНИЕ:** Острой патологии не выявлено.",
+                }
+
+        res_relay = process_completed_study(
+            study_dir,
+            {"file_count": 4, "meta": {"patient_id": "P2", "patient_name": "RELAY"}},
+            {
+                "rad_api_key": "rad_live_fake",
+                "telegram_bot_token": "",
+                "telegram_group_id": "-100999",
+            },
+            log_fn=lambda _: None,
+            api_client=_FakeRelayClient(),
+        )
+        assert res_relay["status"] == "sent" and res_relay["delivery"] == "server_2gb" and res_relay["parts_sent"] == 1
+        assert Path(res_relay["docx"]).is_file()
+
+        # 8) Legacy local fallback delivery (only when local bot_token is explicitly provided)
         class _FakeClient:
             def analyze_mri_zip(self, zip_path, **kwargs):
                 return {
@@ -114,6 +143,7 @@ def main() -> int:
                     "dicom_index_code": "RAD-MOCK01",
                     "inference_seconds": 11.2,
                     "credits_remaining": 19,
+                    "telegram_delivered": False,
                     "report_uz": "**XULOSA:** O'tkir patologiya aniqlanmadi.",
                     "report_ru": "**ЗАКЛЮЧЕНИЕ:** Острой патологии не выявлено.",
                 }

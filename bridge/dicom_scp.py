@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -8,10 +9,29 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pydicom
-from pynetdicom import AE, evt, AllStoragePresentationContexts
+from pynetdicom import AE, ALL_TRANSFER_SYNTAXES, AllStoragePresentationContexts, evt
 from pynetdicom.sop_class import Verification
+from pynetdicom import sop_class as _sop_class
 
 logger = logging.getLogger(__name__)
+
+_NON_MRI_IMAGING_MODALITIES = {
+    "CT", "CR", "DX", "US", "XA", "RF", "MG", "NM", "PT", "BMD", "IO", "PX", "OPT", "OCT",
+}
+_SIDECAR_MODALITIES = {"SR", "PR", "KO", "REG", "SEG", "DOC", "OT", "SC"}
+
+_PRIORITY_SOP_NAMES = (
+    "MRImageStorage",
+    "EnhancedMRImageStorage",
+    "MRSpectroscopyStorage",
+    "EnhancedMRColorImageStorage",
+    "LegacyConvertedEnhancedMRImageStorage",
+    "SecondaryCaptureImageStorage",
+    "BasicTextSRStorage",
+    "EnhancedSRStorage",
+    "ComprehensiveSRStorage",
+    "GrayscaleSoftcopyPresentationStateStorage",
+)
 
 
 def _safe_name(val: str, fallback: str = "study") -> str:
@@ -26,16 +46,24 @@ class StudyIdleTracker:
         self,
         idle_timeout_seconds: float,
         on_study_complete: Callable[[Path, dict[str, Any]], None],
+        dedup_window_seconds: float = 900.0,
     ) -> None:
         self.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
         self.on_study_complete = on_study_complete
+        self.dedup_window_seconds = max(0.0, float(dedup_window_seconds))
         self._lock = threading.Lock()
+        self._dispatched_lock = threading.Lock()
+        self._recent_dispatched: dict[str, float] = {}
         self._active: dict[str, dict[str, Any]] = {}
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def register_file(self, study_uid: str, study_dir: Path, meta: dict[str, Any]) -> None:
+    def register_file(self, study_uid: str, study_dir: Path, meta: dict[str, Any]) -> bool:
         now = time.monotonic()
+        with self._dispatched_lock:
+            prev_ts = self._recent_dispatched.get(study_uid)
+            if prev_ts is not None and (now - prev_ts) < self.dedup_window_seconds:
+                return False
         with self._lock:
             entry = self._active.get(study_uid)
             if entry is None:
@@ -53,6 +81,7 @@ class StudyIdleTracker:
                 for k, v in meta.items():
                     if v and not entry["meta"].get(k):
                         entry["meta"][k] = v
+        return True
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -77,6 +106,14 @@ class StudyIdleTracker:
             ]
             for uid in done_keys:
                 ready.append(self._active.pop(uid))
+        if ready:
+            with self._dispatched_lock:
+                # Prune expired entries
+                cutoff = now - self.dedup_window_seconds
+                for old_uid in [k for k, ts in self._recent_dispatched.items() if ts < cutoff]:
+                    self._recent_dispatched.pop(old_uid, None)
+                for item in ready:
+                    self._recent_dispatched[item["study_uid"]] = now
         for item in ready:
             try:
                 self.on_study_complete(item["study_dir"], item)
@@ -105,7 +142,7 @@ class DicomScpReceiver:
         port: int = 11112,
         ae_title: str = "RAD_BRIDGE",
         incoming_dir: Path | str = "incoming",
-        idle_timeout_seconds: float = 25.0,
+        idle_timeout_seconds: float = 45.0,
         reject_ct: bool = True,
         on_study_complete: Callable[[Path, dict[str, Any]], None],
         on_log: Callable[[str], None] | None = None,
@@ -120,6 +157,8 @@ class DicomScpReceiver:
         self.tracker = StudyIdleTracker(idle_timeout_seconds, on_study_complete)
         self._ae: AE | None = None
         self._server: Any = None
+        self._recv_counts: dict[str, int] = {}
+        self._recv_lock = threading.Lock()
 
     def _log(self, msg: str) -> None:
         self.on_log(msg)
@@ -131,10 +170,14 @@ class DicomScpReceiver:
     def _handle_store(self, event: Any) -> int:
         ds: pydicom.Dataset = event.dataset
         ds.file_meta = event.file_meta
-        modality = str(getattr(ds, "Modality", "MR") or "MR").upper()
-        if self.reject_ct and modality not in ("MR", "MRI", ""):
-            self._log(f"🚫 Rad etildi: Modality={modality} (faqat MRT qabul qilinadi, KT emas!)")
+        modality = str(getattr(ds, "Modality", "MR") or "MR").strip().upper()
+        if self.reject_ct and modality in _NON_MRI_IMAGING_MODALITIES:
+            self._log(f"🚫 Rad etildi: Modality={modality} (faqat MRT qabul qilinadi!)")
             return 0xA700  # Refused
+
+        if modality in _SIDECAR_MODALITIES:
+            # Acknowledge Siemens/GE/Philips SR/PR/KO/OT/SC helper objects silently without aborting transfer
+            return 0x0000
 
         study_uid = str(getattr(ds, "StudyInstanceUID", "") or "UNKNOWN_STUDY")
         series_uid = str(getattr(ds, "SeriesInstanceUID", "") or "UNKNOWN_SERIES")
@@ -147,16 +190,17 @@ class DicomScpReceiver:
 
         folder_name = f"{_safe_name(study_date, 'date')}_{_safe_name(patient_id, 'pat')}_{_safe_name(study_uid[-10:], 'uid')}"
         study_dir = self.incoming_dir / folder_name
-        series_dir = study_dir / _safe_name(series_uid[-12:], "series")
+        series_dir = study_dir / _safe_name(series_uid[-16:], "series")
         series_dir.mkdir(parents=True, exist_ok=True)
 
-        out_file = series_dir / f"{_safe_name(sop_uid[-16:], 'slice')}.dcm"
+        short_hash = hashlib.sha1(sop_uid.encode("utf-8")).hexdigest()[:6]
+        out_file = series_dir / f"{_safe_name(sop_uid[-24:], 'slice')}_{short_hash}.dcm"
         try:
             ds.save_as(str(out_file), enforce_file_format=True)
         except TypeError:
             ds.save_as(str(out_file), write_like_original=False)
 
-        self.tracker.register_file(
+        accepted = self.tracker.register_file(
             study_uid,
             study_dir,
             {
@@ -168,12 +212,41 @@ class DicomScpReceiver:
                 "modality": modality,
             },
         )
+        if accepted:
+            with self._recv_lock:
+                cnt = self._recv_counts.get(study_uid, 0) + 1
+                self._recv_counts[study_uid] = cnt
+            if cnt == 1 or cnt % 5 == 0:
+                self._log(f"📥 Qabul qilinmoqda: {patient_id} ({modality}) — {cnt} ta fayl")
         return 0x0000
 
-    def start(self) -> None:
+    def _build_ae(self) -> AE:
         ae = AE(ae_title=self.ae_title)
-        ae.supported_contexts = AllStoragePresentationContexts[:120]
         ae.add_supported_context(Verification)
+        added: set[str] = {str(Verification)}
+
+        for sop_name in _PRIORITY_SOP_NAMES:
+            uid = getattr(_sop_class, sop_name, None)
+            if uid is None:
+                continue
+            uid_str = str(uid)
+            if uid_str in added:
+                continue
+            ae.add_supported_context(uid, ALL_TRANSFER_SYNTAXES)
+            added.add(uid_str)
+
+        for cx in AllStoragePresentationContexts:
+            if len(added) >= 127:
+                break
+            uid_str = str(cx.abstract_syntax)
+            if uid_str in added:
+                continue
+            ae.add_supported_context(cx.abstract_syntax, ALL_TRANSFER_SYNTAXES)
+            added.add(uid_str)
+        return ae
+
+    def start(self) -> None:
+        ae = self._build_ae()
         handlers = [
             (evt.EVT_C_ECHO, self._handle_echo),
             (evt.EVT_C_STORE, self._handle_store),

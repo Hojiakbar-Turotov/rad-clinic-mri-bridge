@@ -13,7 +13,7 @@ class ApiStandbyError(RuntimeError):
 class RadAssistantApiClient:
     """Client calling rad-assistant.uz Public MRI API v1 (purchase-gated by API key)."""
 
-    def __init__(self, base_url: str = "https://rad-assistant.uz", api_key: str = "", timeout: int = 180) -> None:
+    def __init__(self, base_url: str = "https://rad-assistant.uz", api_key: str = "", timeout: int = 360) -> None:
         self.base_url = str(base_url or "https://rad-assistant.uz").rstrip("/")
         self.api_key = str(api_key or "").strip()
         self.timeout = int(timeout)

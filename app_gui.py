@@ -10,7 +10,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -44,7 +44,7 @@ def load_cfg() -> dict[str, Any]:
         data = json.loads(src.read_text(encoding="utf-8-sig"))
     data.setdefault("ae_title", "RAD_BRIDGE")
     data.setdefault("port", 11112)
-    data.setdefault("idle_timeout_seconds", 25)
+    data.setdefault("idle_timeout_seconds", 45)
     data.setdefault("incoming_dir", str(ROOT_DIR / "incoming"))
     data.setdefault("reject_ct", True)
     data.setdefault("organ", "auto")
@@ -142,12 +142,14 @@ class BridgeApp(tk.Tk):
         ttk.Label(tg, text="Max ZIP qism (MB):").grid(row=2, column=0, sticky="e", **pad)
         self.var_part_mb = tk.StringVar(value=str(self.cfg["max_tg_part_mb"]))
         ttk.Entry(tg, textvariable=self.var_part_mb, width=8).grid(row=2, column=1, sticky="w", **pad)
+        ttk.Label(tg, text="(Telegram cloud ≤ 45 MB · Word .docx yuboriladi)").grid(row=2, column=2, sticky="w", **pad)
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", padx=10, pady=6)
         self.btn_toggle = ttk.Button(btns, text="▶ Serverni yoqish", command=self._toggle_server)
         self.btn_toggle.pack(side="left", padx=4)
         ttk.Button(btns, text="💾 Sozlamalarni saqlash", command=self._save_from_ui).pack(side="left", padx=4)
+        ttk.Button(btns, text="🔄 Mavjud papkani yuborish", command=self._process_existing_folder).pack(side="left", padx=4)
         ttk.Button(btns, text="📂 Qabul qilingan papka", command=self._open_incoming).pack(side="left", padx=4)
 
         log_box = ttk.LabelFrame(self, text="Jonli jurnal")
@@ -209,6 +211,39 @@ class BridgeApp(tk.Tk):
             os.startfile(str(p))
         else:
             subprocess.Popen(["xdg-open", str(p)])
+
+    def _process_existing_folder(self) -> None:
+        cfg = self._save_from_ui()
+        init_dir = Path(cfg["incoming_dir"])
+        init_dir.mkdir(parents=True, exist_ok=True)
+        chosen = filedialog.askdirectory(title="DICOM papkani tanlang", initialdir=str(init_dir))
+        if not chosen:
+            return
+        study_dir = Path(chosen)
+        files = [f for f in study_dir.rglob("*") if f.is_file() and f.suffix.lower() not in {".docx", ".doc", ".pdf", ".txt", ".json"}]
+        if not files:
+            self._log(f"⚠️ Tanlangan papkada DICOM fayl topilmadi: {study_dir}")
+            return
+        meta: dict[str, Any] = {"patient_id": study_dir.name, "patient_name": "UNKNOWN", "study_date": ""}
+        try:
+            import pydicom
+
+            ds = pydicom.dcmread(str(files[0]), stop_before_pixels=True, force=True)
+            meta = {
+                "patient_id": str(getattr(ds, "PatientID", "") or study_dir.name),
+                "patient_name": str(getattr(ds, "PatientName", "") or "UNKNOWN"),
+                "study_date": str(getattr(ds, "StudyDate", "") or ""),
+                "modality": str(getattr(ds, "Modality", "MR") or "MR"),
+            }
+        except Exception:
+            pass
+        info = {"study_uid": study_dir.name, "study_dir": study_dir, "file_count": len(files), "meta": meta}
+        threading.Thread(
+            target=process_completed_study,
+            args=(study_dir, info, cfg),
+            kwargs={"log_fn": self._log},
+            daemon=True,
+        ).start()
 
     def _toggle_server(self) -> None:
         if self.receiver is None:

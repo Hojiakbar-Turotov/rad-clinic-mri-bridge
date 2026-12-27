@@ -1,0 +1,9 @@
+config.json
+.env
+incoming/
+processed/
+*.zip
+*.dcm
+__pycache__/
+*.pyc
+.venv/

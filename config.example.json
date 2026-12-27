@@ -1,0 +1,15 @@
+{
+  "ae_title": "RAD_BRIDGE",
+  "port": 11112,
+  "idle_timeout_seconds": 25,
+  "incoming_dir": "./incoming",
+  "reject_ct": true,
+  "organ": "auto",
+  "languages": "en,uz,ru",
+  "rad_api_url": "https://rad-assistant.uz",
+  "rad_api_key": "",
+  "telegram_bot_token": "",
+  "telegram_group_id": "",
+  "telegram_api_base": "https://api.telegram.org",
+  "max_tg_part_mb": 45
+}

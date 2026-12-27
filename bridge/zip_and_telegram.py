@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import os
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import requests
+
+DEFAULT_TG_API_BASE = "https://api.telegram.org"
+
+
+def _safe_stem(name: str, fallback: str = "mri_study") -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "").strip()).strip("._-")
+    return s[:60] or fallback
+
+
+def build_single_study_zip(study_dir: Path | str, out_zip: Path | str) -> Path:
+    """Create a single ZIP archive containing all files in study_dir (for API upload)."""
+    src = Path(study_dir)
+    out = Path(out_zip)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zf:
+        for root, _, files in os.walk(src):
+            for fname in sorted(files):
+                fpath = Path(root) / fname
+                rel = str(fpath.relative_to(src)).replace("\\", "/")
+                zf.write(fpath, arcname=rel)
+    return out
+
+
+def build_telegram_zip_parts(
+    study_dir: Path | str,
+    out_dir: Path | str,
+    base_name: str,
+    *,
+    max_part_mb: float = 45.0,
+    telegram_api_base: str = DEFAULT_TG_API_BASE,
+) -> list[Path]:
+    """
+    Create standalone valid .zip archive(s) sized safely for Telegram Bot API:
+    - Standard api.telegram.org (50 MB cap): splits into valid standalone part1_of_N.zip <= max_part_mb (default 45 MB).
+    - Custom local Bot API server (up to 2000 MB): sends 1 single ZIP archive!
+    """
+    src = Path(study_dir)
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    stem = _safe_stem(base_name)
+
+    is_local_bot_api = telegram_api_base.rstrip("/").lower() != DEFAULT_TG_API_BASE
+    if is_local_bot_api:
+        single = dest / f"{stem}.zip"
+        build_single_study_zip(src, single)
+        return [single]
+
+    max_bytes = max(1024 * 1024, int(float(max_part_mb) * 1024 * 1024))
+    all_files: list[tuple[Path, str]] = []
+    for root, _, files in os.walk(src):
+        for fname in sorted(files):
+            fp = Path(root) / fname
+            rel = str(fp.relative_to(src)).replace("\\", "/")
+            all_files.append((fp, rel))
+    if not all_files:
+        raise ValueError(f"ZIP uchun fayl topilmadi: {src}")
+
+    # First try creating a single ZIP; if it fits under max_bytes, done!
+    single_try = dest / f"{stem}.zip"
+    build_single_study_zip(src, single_try)
+    if single_try.stat().st_size <= max_bytes:
+        return [single_try]
+    single_try.unlink(missing_ok=True)
+
+    # Otherwise split into valid standalone ZIP archives, each strictly <= max_bytes
+    temp_parts: list[Path] = []
+    part_idx = 1
+    cur_zf: zipfile.ZipFile | None = None
+    cur_path: Path | None = None
+    cur_entries = 0
+
+    def _open_part(idx: int) -> tuple[Path, zipfile.ZipFile]:
+        p = dest / f"{stem}_tmp_part{idx}.zip"
+        return p, zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4)
+
+    cur_path, cur_zf = _open_part(part_idx)
+    for fp, rel in all_files:
+        est_size = fp.stat().st_size
+        # Check current actual file size on disk before adding next slice
+        if cur_entries > 0 and (cur_path.stat().st_size + est_size > max_bytes):
+            cur_zf.close()
+            temp_parts.append(cur_path)
+            part_idx += 1
+            cur_path, cur_zf = _open_part(part_idx)
+            cur_entries = 0
+        cur_zf.write(fp, arcname=rel)
+        cur_entries += 1
+    if cur_zf is not None:
+        cur_zf.close()
+    if cur_path is not None and cur_entries > 0:
+        temp_parts.append(cur_path)
+
+    total = len(temp_parts)
+    final_parts: list[Path] = []
+    for i, tp in enumerate(temp_parts, start=1):
+        final_p = dest / f"{stem}_part{i}_of_{total}.zip"
+        tp.replace(final_p)
+        final_parts.append(final_p)
+    return final_parts
+
+
+def _chunk_text(text: str, max_len: int = 3900) -> list[str]:
+    s = str(text or "").strip()
+    if not s:
+        return []
+    chunks: list[str] = []
+    while len(s) > max_len:
+        cut = s.rfind("\n", 0, max_len)
+        if cut < max_len // 2:
+            cut = max_len
+        chunks.append(s[:cut].strip())
+        s = s[cut:].strip()
+    if s:
+        chunks.append(s)
+    return chunks
+
+
+def send_telegram_message(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    *,
+    telegram_api_base: str = DEFAULT_TG_API_BASE,
+) -> bool:
+    if not bot_token or not chat_id:
+        raise ValueError("Telegram bot_token va group_id majburiy.")
+    base = telegram_api_base.rstrip("/")
+    url = f"{base}/bot{bot_token}/sendMessage"
+    for chunk in _chunk_text(text):
+        r = requests.post(
+            url,
+            json={"chat_id": str(chat_id), "text": chunk},
+            timeout=30,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram xatosi: {data}")
+    return True
+
+
+def send_telegram_documents(
+    bot_token: str,
+    chat_id: str,
+    zip_parts: list[Path],
+    caption_prefix: str = "DICOM",
+    *,
+    telegram_api_base: str = DEFAULT_TG_API_BASE,
+) -> int:
+    if not bot_token or not chat_id:
+        raise ValueError("Telegram bot_token va group_id majburiy.")
+    base = telegram_api_base.rstrip("/")
+    url = f"{base}/bot{bot_token}/sendDocument"
+    total = len(zip_parts)
+    sent = 0
+    for i, zp in enumerate(zip_parts, start=1):
+        cap = f"{caption_prefix} ({i}/{total}) — {zp.stat().st_size / (1024 * 1024):.1f} MB"
+        with open(zp, "rb") as f:
+            r = requests.post(
+                url,
+                data={"chat_id": str(chat_id), "caption": cap},
+                files={"document": (zp.name, f, "application/zip")},
+                timeout=300,
+            )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram sendDocument xatosi: {data}")
+        sent += 1
+    return sent
+
+
+def send_test_message(
+    bot_token: str,
+    chat_id: str,
+    *,
+    telegram_api_base: str = DEFAULT_TG_API_BASE,
+) -> bool:
+    return send_telegram_message(
+        bot_token,
+        chat_id,
+        "✅ RadClinic MRI Bridge ulandi! MRT tekshiruvlari va AI xulosalari shu guruhga yuboriladi.",
+        telegram_api_base=telegram_api_base,
+    )

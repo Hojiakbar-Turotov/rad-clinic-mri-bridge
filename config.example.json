@@ -8,5 +8,7 @@
   "languages": "en,uz,ru",
   "rad_api_url": "https://rad-assistant.uz",
   "rad_api_key": "",
-  "telegram_group_id": ""
+  "telegram_group_id": "",
+  "settings_password_salt": "",
+  "settings_password_hash": ""
 }

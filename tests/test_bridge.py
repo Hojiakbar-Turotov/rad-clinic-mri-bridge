@@ -17,6 +17,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from bridge.dicom_scp import DicomScpReceiver, StudyIdleTracker
 from bridge.docx_report import build_bridge_report_docx
+from bridge.security import (
+    MASK_PLACEHOLDER,
+    has_settings_password,
+    hash_settings_password,
+    set_settings_password_in_cfg,
+    verify_settings_password,
+)
+from bridge.tray import create_tray_icon_image
 from bridge.worker import process_completed_study
 from bridge.zip_and_telegram import DEFAULT_TG_API_BASE, build_telegram_zip_parts
 
@@ -169,7 +177,30 @@ def main() -> int:
         assert "wordprocessingml" in sent_docx[0][2]
         assert len(sent_zips) >= 2 and all(z.suffix == ".zip" for z in sent_zips)
 
-    print("ALL RADCLINIC MRI BRIDGE V2 TESTS PASSED (CLAMP <=45MB, DOCX, SR/CT, DEDUP, DELIVERY)!")
+        # 9) v2.2 PBKDF2 settings password lock & tray icon image
+        salt, digest = hash_settings_password("password")
+        assert salt and digest and digest != "password"
+        assert verify_settings_password("password", salt, digest) is True
+        assert verify_settings_password("wrong!", salt, digest) is False
+        assert verify_settings_password("", salt, digest) is False
+        try:
+            hash_settings_password("123")
+            raise AssertionError("Expected ValueError for short password")
+        except ValueError:
+            pass
+        cfg_pw = {"port": 11115, "rad_api_key": "rad_live_real", "settings_password": "plain"}
+        assert has_settings_password(cfg_pw) is False
+        set_settings_password_in_cfg(cfg_pw, "password")
+        assert has_settings_password(cfg_pw) is True
+        assert "settings_password" not in cfg_pw
+        assert verify_settings_password("password", cfg_pw["settings_password_salt"], cfg_pw["settings_password_hash"])
+        # Ensure placeholder constant matches spec
+        assert MASK_PLACEHOLDER == "****"
+        assert cfg_pw["rad_api_key"] != MASK_PLACEHOLDER
+        icon_img = create_tray_icon_image()
+        assert icon_img.size == (64, 64) and icon_img.mode == "RGBA"
+
+    print("ALL RADCLINIC MRI BRIDGE V2.2 TESTS PASSED (CLAMP <=45MB, DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD)!")
     return 0
 
 

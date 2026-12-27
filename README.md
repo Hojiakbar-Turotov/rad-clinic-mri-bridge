@@ -1,4 +1,4 @@
-# RadClinic MRI Bridge (Windows) — v2.1
+# RadClinic MRI Bridge (Windows) — v2.2
 
 Standalone Windows desktop application connecting an **MRI scanner directly over LAN (DICOM C-STORE SCP)** to the **rad-assistant.uz Public MRI API v1** and a **Telegram group** (with **zero Telegram bot token stored on the clinic PC**!).
 
@@ -10,6 +10,8 @@ Standalone Windows desktop application connecting an **MRI scanner directly over
    - Builds and delivers a formatted **Word (`.docx`) report** + **1 single unsplit DICOM `.zip` (up to 2 GB)** directly to your Telegram group via the server's Local Bot API!
    - Also saves a local Word (`.docx`) copy inside the clinic's `incoming/<study>/` folder.
 4. **Zero bot token on the clinic PC:** Only `rad_api_key` and `telegram_group_id` are needed locally!
+5. **Background System Tray mode (`v2.2`):** Clicking **X** or **⬇️ Fonga yashirish** minimizes the app silently into the Windows System Tray (clock area) with no open console window (`pythonw.exe`). Right-click the `RA` tray icon to reopen or exit.
+6. **Password-protected `****` settings lock (`v2.2`):** On first run, the app prompts you to set a password **twice** (stored as salted PBKDF2-HMAC-SHA256). Whenever settings are saved, all fields immediately lock and display `****` — unlocking to edit or fully exiting from the tray requires the password.
 
 ## Quickstart
 1. Copy `config.example.json` → `config.json`.
@@ -19,5 +21,5 @@ Standalone Windows desktop application connecting an **MRI scanner directly over
    .\.venv\Scripts\pip.exe install -r requirements.txt
    ```
 3. Open Windows Firewall TCP port `11112` (or your chosen port) and run `START_RAD_CLINIC_BRIDGE.bat`.
-4. Enter your purchased **API Key** (`rad_live_...`) and **Telegram Group ID** (`-100...`), click **✈️ Guruhni sinash**, then **▶ Serverni yoqish**.
+4. Set your settings password (entered twice). Enter your purchased **API Key** (`rad_live_...`) and **Telegram Group ID** (`-100...`), click **✈️ Guruhni sinash**, **💾 Sozlamalarni saqlash** (locks all fields to `****`), then **▶ Serverni yoqish**.
 5. On the MRI scanner console, add destination: **IP = shown LAN IP**, **AE Title = `RAD_BRIDGE`**, **Port = `11112`**.

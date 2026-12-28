@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import socket
@@ -136,13 +137,18 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.3.2)")
-        self.geometry("820x780")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4)")
+        self.geometry("820x835")
         self.cfg = load_cfg()
         self.receiver: DicomScpReceiver | None = None
         self.puller: MriAutoPuller | None = None
         self._settings_locked = False
         self._tray_notified = False
+        self._prog_active = False
+        self._prog_started_ts = 0.0
+        self._prog_pulse = False
+        self._prog_last_pct = 0
+        self._prog_done_reset_ts = 0.0
         self.tray = TrayManager(
             on_show=lambda: self.after(0, self._restore_from_tray),
             on_exit=lambda: self.after(0, self._exit_from_tray),
@@ -151,6 +157,7 @@ class BridgeApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
 
         self._build_ui()
+        self.after(1000, self._tick_progress_clock)
         self._log(f"🌐 Ushbu kompyuter LAN IP: {get_lan_ip()} (MRI qurilmasi sozlamasiga kiriting)")
         if not self.cfg.get("rad_api_key"):
             self._log("⏳ API kalit hali kiritilmagan — kalit sotib olingach kiritib, tizimni ishga tushiring.")
@@ -275,10 +282,83 @@ class BridgeApp(tk.Tk):
         ttk.Button(btns_row2, text="📂 Qabul qilingan papka", command=self._open_incoming).pack(side="left", padx=4)
         ttk.Button(btns_row2, text="⬇️ Fonga yashirish", command=self._hide_to_tray).pack(side="left", padx=4)
 
+        prog_box = ttk.LabelFrame(self, text="Jarayon holati")
+        prog_box.pack(fill="x", padx=10, pady=(2, 4))
+        prog_top = ttk.Frame(prog_box)
+        prog_top.pack(fill="x", padx=8, pady=(4, 2))
+        self.lbl_prog_pct = ttk.Label(prog_top, text="0%", font=("Segoe UI", 10, "bold"), foreground="#0284c7", width=6)
+        self.lbl_prog_pct.pack(side="left")
+        self.lbl_prog_stage = ttk.Label(prog_top, text="🟢 Kutish rejimida — MRI monitoring faol", font=("Segoe UI", 9))
+        self.lbl_prog_stage.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self.lbl_prog_heartbeat = ttk.Label(prog_top, text="● Monitoring faol", font=("Segoe UI", 9, "bold"), foreground="#16a34a")
+        self.lbl_prog_heartbeat.pack(side="right")
+        self.progress_bar = ttk.Progressbar(prog_box, orient="horizontal", mode="determinate", maximum=100, value=0)
+        self.progress_bar.pack(fill="x", padx=8, pady=(2, 6))
+
         log_box = ttk.LabelFrame(self, text="Jonli jurnal")
         log_box.pack(fill="both", expand=True, padx=10, pady=5)
-        self.log_text = scrolledtext.ScrolledText(log_box, height=11, state="disabled", font=("Consolas", 9))
+        self.log_text = scrolledtext.ScrolledText(log_box, height=10, state="disabled", font=("Consolas", 9))
         self.log_text.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _set_progress(self, pct: int, text: str) -> None:
+        clamped = max(0, min(100, int(pct)))
+        msg = str(text or "")
+
+        def _apply() -> None:
+            now = time.monotonic()
+            self.progress_bar["value"] = clamped
+            self.lbl_prog_pct.configure(text=f"{clamped}%")
+            if msg:
+                self.lbl_prog_stage.configure(text=msg)
+            is_terminal = clamped >= 100 or (clamped == 0 and any(ch in msg for ch in ("❌", "⚠️", "Kutish")))
+            if is_terminal:
+                self._prog_active = False
+                self._prog_last_pct = clamped
+                self._prog_done_reset_ts = now + (12.0 if clamped >= 100 else 0.0)
+                if clamped >= 100:
+                    self.lbl_prog_pct.configure(foreground="#16a34a")
+                    self.lbl_prog_heartbeat.configure(text="● Yakunlandi", foreground="#16a34a")
+                elif "❌" in msg:
+                    self.lbl_prog_pct.configure(foreground="#dc2626")
+                    self.lbl_prog_heartbeat.configure(text="● Xato", foreground="#dc2626")
+                else:
+                    self.lbl_prog_pct.configure(foreground="#0284c7")
+                    self.lbl_prog_heartbeat.configure(text="● Kutish rejimi", foreground="#0284c7")
+            else:
+                if not self._prog_active or clamped < self._prog_last_pct - 20:
+                    self._prog_started_ts = now
+                self._prog_active = True
+                self._prog_last_pct = clamped
+                self._prog_done_reset_ts = 0.0
+                self.lbl_prog_pct.configure(foreground="#0284c7")
+                self._render_active_heartbeat(now)
+
+        self.after(0, _apply)
+
+    def _render_active_heartbeat(self, now: float) -> None:
+        elapsed = max(0, int(now - self._prog_started_ts))
+        mm, ss = divmod(elapsed, 60)
+        dot = "●" if self._prog_pulse else "○"
+        self.lbl_prog_heartbeat.configure(text=f"{dot} Faol · ⏱ {mm:02d}:{ss:02d}", foreground="#0284c7")
+
+    def _tick_progress_clock(self) -> None:
+        now = time.monotonic()
+        self._prog_pulse = not self._prog_pulse
+        if self._prog_active:
+            self._render_active_heartbeat(now)
+        elif self._prog_done_reset_ts and now >= self._prog_done_reset_ts:
+            self._prog_done_reset_ts = 0.0
+            self.progress_bar["value"] = 0
+            self.lbl_prog_pct.configure(text="0%", foreground="#0284c7")
+            self.lbl_prog_stage.configure(text="🟢 Kutish rejimida — MRI monitoring faol")
+            self.lbl_prog_heartbeat.configure(text="● Monitoring faol", foreground="#16a34a")
+        elif not self._prog_done_reset_ts:
+            if self.receiver is not None:
+                dot = "●" if self._prog_pulse else "○"
+                self.lbl_prog_heartbeat.configure(text=f"{dot} Monitoring faol", foreground="#16a34a")
+            else:
+                self.lbl_prog_heartbeat.configure(text="● To‘xtatilgan", foreground="#64748b")
+        self.after(1000, self._tick_progress_clock)
 
     def _log(self, msg: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -620,6 +700,7 @@ class BridgeApp(tk.Tk):
                 try:
                     if mode == "C-MOVE":
                         self._log(f"📥 Qo‘lda C-MOVE so‘ralmoqda ({pid})...")
+                        self._set_progress(5, f"📤 C-MOVE so‘ralmoqda ({pid})...")
                         ok, msg = retrieve_study_cmove(
                             cfg["mri_host"],
                             int(cfg["mri_port"]),
@@ -628,10 +709,14 @@ class BridgeApp(tk.Tk):
                             cfg["ae_title"],
                             uid,
                             on_log=self._log,
+                            on_progress=self._set_progress,
                         )
                         self._log(msg if ok else f"❌ {msg}")
+                        if not ok:
+                            self._set_progress(0, f"❌ {msg[:80]}")
                     else:
                         self._log(f"📥 Qo‘lda yuklanmoqda ({pid})...")
+                        self._set_progress(5, f"📥 C-GET yuklanmoqda ({pid})...")
                         res = retrieve_study_cget(
                             cfg["mri_host"],
                             int(cfg["mri_port"]),
@@ -641,6 +726,7 @@ class BridgeApp(tk.Tk):
                             Path(cfg["incoming_dir"]),
                             reject_ct=bool(cfg.get("reject_ct", True)),
                             on_log=self._log,
+                            on_progress=self._set_progress,
                         )
                         if res.get("ok"):
                             info = {
@@ -649,11 +735,19 @@ class BridgeApp(tk.Tk):
                                 "file_count": res["file_count"],
                                 "meta": res.get("meta") or st,
                             }
-                            process_completed_study(res["study_dir"], info, cfg, log_fn=self._log)
+                            process_completed_study(
+                                res["study_dir"],
+                                info,
+                                cfg,
+                                log_fn=self._log,
+                                on_progress=self._set_progress,
+                            )
                         else:
                             self._log(f"❌ C-GET bo‘sh ({pid}): {res.get('error')}")
+                            self._set_progress(0, f"❌ C-GET bo‘sh ({pid})")
                 except Exception as exc:
                     self._log(f"❌ Yuklash xatosi ({pid}): {exc}")
+                    self._set_progress(0, f"❌ Yuklash xatosi ({pid})")
 
             threading.Thread(target=_do_pull, daemon=True).start()
 
@@ -752,7 +846,7 @@ class BridgeApp(tk.Tk):
         threading.Thread(
             target=process_completed_study,
             args=(study_dir, info, cfg),
-            kwargs={"log_fn": self._log},
+            kwargs={"log_fn": self._log, "on_progress": self._set_progress},
             daemon=True,
         ).start()
 
@@ -770,7 +864,7 @@ class BridgeApp(tk.Tk):
                     threading.Thread(
                         target=process_completed_study,
                         args=(d, info, load_cfg()),
-                        kwargs={"log_fn": self._log},
+                        kwargs={"log_fn": self._log, "on_progress": self._set_progress},
                         daemon=True,
                     ).start()
 
@@ -782,6 +876,7 @@ class BridgeApp(tk.Tk):
                     reject_ct=bool(cfg.get("reject_ct", True)),
                     on_study_complete=_on_ready,
                     on_log=self._log,
+                    on_progress=self._set_progress,
                 )
                 self.receiver.start()
 
@@ -790,6 +885,7 @@ class BridgeApp(tk.Tk):
                         get_cfg=load_cfg,
                         on_study_ready=_on_ready,
                         on_log=self._log,
+                        on_progress=self._set_progress,
                         state_path=STATE_PATH,
                     )
                     self.puller.start()
@@ -848,12 +944,43 @@ class BridgeApp(tk.Tk):
         self.destroy()
 
 
+_SINGLE_INSTANCE_HANDLE: Any = None
+
+
+def _acquire_single_instance_mutex() -> bool:
+    """Prevent two GUI copies from competing for the same DICOM port on Windows."""
+    global _SINGLE_INSTANCE_HANDLE
+    if os.name != "nt":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\RadClinicMriBridgeSingleInstance")
+        if not handle:
+            return True
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _SINGLE_INSTANCE_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="RadClinic MRI Bridge (Windows DICOM SCP + Auto-Pull -> API -> Telegram)")
     parser.add_argument("--headless", action="store_true", help="Run without GUI window.")
     args = parser.parse_args()
     if args.headless:
         return run_headless()
+    if not _acquire_single_instance_mutex():
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo(
+            "RadClinic MRI Bridge",
+            "Dastur allaqachon ishlamoqda!\n\nUni ochish uchun soat yonidagi (System Tray) RA belgisini bosing.",
+        )
+        root.destroy()
+        return 0
     app = BridgeApp()
     app.mainloop()
     return 0

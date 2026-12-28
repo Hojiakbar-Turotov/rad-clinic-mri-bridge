@@ -385,9 +385,11 @@ def retrieve_study_cget(
     reject_ct: bool = True,
     timeout: int = 300,
     on_log: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Download an entire MR study directly from the MRI scanner via C-GET."""
     log = on_log or (lambda _m: None)
+    prog = on_progress or (lambda _p, _t: None)
     dest_base = Path(dest_root)
     dest_base.mkdir(parents=True, exist_ok=True)
     saved_files = 0
@@ -429,6 +431,7 @@ def retrieve_study_cget(
             out_name = f"mr_{saved_files + 1:04d}.dcm"
             ds.save_as(str(saved_dir / out_name), enforce_file_format=True)
             saved_files += 1
+            prog(min(30, 5 + saved_files), f"📥 MRI dan olinmoqda ({pid}): {saved_files} ta fayl")
             if saved_files == 1 or saved_files % 10 == 0:
                 log(f"📥 MRI dan olinmoqda: {pid} — {saved_files} ta fayl")
             return 0x0000
@@ -491,9 +494,11 @@ def retrieve_study_cmove(
     *,
     timeout: int = 300,
     on_log: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str]:
     """Ask the MRI scanner to push a study via C-MOVE to our local C-STORE SCP."""
     log = on_log or (lambda _m: None)
+    prog = on_progress or (lambda _p, _t: None)
     ae = AE(ae_title=(str(local_ae or "RAD_BRIDGE").strip() or "RAD_BRIDGE")[:16])
     ae.acse_timeout = 15
     ae.dimse_timeout = timeout
@@ -510,7 +515,9 @@ def retrieve_study_cmove(
         final_status = None
         completed = 0
         failed = 0
+        remaining = 0
         log(f"📤 C-MOVE so‘rovi yuborildi ({remote_ae} → {move_dest_ae})...")
+        prog(5, f"📤 C-MOVE so‘rovi yuborildi ({remote_ae} → {move_dest_ae})...")
         for status, _ident in assoc.send_c_move(
             ds_q,
             str(move_dest_ae).strip()[:16],
@@ -520,11 +527,19 @@ def retrieve_study_cmove(
                 final_status = status.Status
                 c_val = getattr(status, "NumberOfCompletedSuboperations", None)
                 f_val = getattr(status, "NumberOfFailedSuboperations", None)
+                r_val = getattr(status, "NumberOfRemainingSuboperations", None)
                 if c_val is not None:
                     completed = int(c_val)
                 if f_val is not None:
                     failed = int(f_val)
+                if r_val is not None:
+                    remaining = int(r_val)
+                total = max(1, completed + remaining + failed)
+                if status.Status in (0xFF00, 0xFF01):
+                    pct = int(5 + 25 * (completed / total))
+                    prog(min(29, pct), f"📥 MRI dan olinmoqda: {completed}/{total} fayl")
         if final_status in (0x0000, 0xB000):
+            prog(30, f"📥 MRI dan olindi ({completed} ta fayl) — yakunlanishi kutilmoqda...")
             if failed:
                 log(f"⚠️ C-MOVE yakunlandi ({completed} ta yuborildi, {failed} ta xato).")
             else:
@@ -546,11 +561,13 @@ class MriAutoPuller:
         get_cfg: Callable[[], dict[str, Any]],
         on_study_ready: Callable[[Path, dict[str, Any]], None],
         on_log: Callable[[str], None] | None = None,
+        on_progress: Callable[[int, str], None] | None = None,
         state_path: Path | str | None = None,
     ) -> None:
         self._get_cfg = get_cfg
         self._on_study_ready = on_study_ready
         self._log = on_log or (lambda _m: None)
+        self._prog = on_progress or (lambda _p, _t: None)
         self.tracker = StudyCompletionTracker(state_path=state_path)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -615,8 +632,16 @@ class MriAutoPuller:
                     mode = str(cfg.get("retrieve_mode") or "C-GET").strip().upper()
                     if mode == "C-MOVE":
                         self._log(f"📤 Avto C-MOVE boshlandi ({pid})...")
+                        self._prog(5, f"📤 Avto C-MOVE boshlandi ({pid})...")
                         ok_mv, msg_mv = retrieve_study_cmove(
-                            host, port, remote_ae, local_ae, local_ae, uid, on_log=self._log
+                            host,
+                            port,
+                            remote_ae,
+                            local_ae,
+                            local_ae,
+                            uid,
+                            on_log=self._log,
+                            on_progress=self._prog,
                         )
                         if ok_mv:
                             self.tracker.mark_done(uid, st)
@@ -633,6 +658,7 @@ class MriAutoPuller:
                             Path(cfg.get("incoming_dir") or "./incoming"),
                             reject_ct=bool(cfg.get("reject_ct", True)),
                             on_log=self._log,
+                            on_progress=self._prog,
                         )
                         if res.get("ok"):
                             self.tracker.mark_done(uid, res.get("meta") or st)

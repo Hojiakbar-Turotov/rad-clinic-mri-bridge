@@ -47,10 +47,12 @@ class StudyIdleTracker:
         idle_timeout_seconds: float,
         on_study_complete: Callable[[Path, dict[str, Any]], None],
         dedup_window_seconds: float = 900.0,
+        on_progress: Callable[[int, str], None] | None = None,
     ) -> None:
         self.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
         self.on_study_complete = on_study_complete
         self.dedup_window_seconds = max(0.0, float(dedup_window_seconds))
+        self.on_progress = on_progress
         self._lock = threading.Lock()
         self._dispatched_lock = threading.Lock()
         self._recent_dispatched: dict[str, float] = {}
@@ -98,6 +100,7 @@ class StudyIdleTracker:
     def flush_ready(self) -> list[dict[str, Any]]:
         now = time.monotonic()
         ready: list[dict[str, Any]] = []
+        waiting_snapshot: list[tuple[str, float, int]] = []
         with self._lock:
             done_keys = [
                 uid
@@ -106,6 +109,17 @@ class StudyIdleTracker:
             ]
             for uid in done_keys:
                 ready.append(self._active.pop(uid))
+            for entry in self._active.values():
+                pid = str((entry.get("meta") or {}).get("patient_id") or entry["study_uid"][-8:])
+                waiting_snapshot.append((pid, max(0.0, now - entry["last_seen"]), int(entry.get("file_count") or 0)))
+        if not ready and waiting_snapshot and self.on_progress is not None:
+            pid, elapsed, cnt = max(waiting_snapshot, key=lambda x: x[1])
+            frac = min(1.0, elapsed / max(1.0, self.idle_timeout_seconds))
+            pct = 30 + int(5 * frac)
+            self.on_progress(
+                pct,
+                f"⏳ Yakunlanish kutilmoqda ({pid}): {int(elapsed)}/{int(self.idle_timeout_seconds)}s ({cnt} fayl)",
+            )
         if ready:
             with self._dispatched_lock:
                 # Prune expired entries
@@ -146,6 +160,7 @@ class DicomScpReceiver:
         reject_ct: bool = True,
         on_study_complete: Callable[[Path, dict[str, Any]], None],
         on_log: Callable[[str], None] | None = None,
+        on_progress: Callable[[int, str], None] | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -154,7 +169,8 @@ class DicomScpReceiver:
         self.incoming_dir.mkdir(parents=True, exist_ok=True)
         self.reject_ct = bool(reject_ct)
         self.on_log = on_log or (lambda msg: logger.info(msg))
-        self.tracker = StudyIdleTracker(idle_timeout_seconds, on_study_complete)
+        self.on_progress = on_progress
+        self.tracker = StudyIdleTracker(idle_timeout_seconds, on_study_complete, on_progress=on_progress)
         self._ae: AE | None = None
         self._server: Any = None
         self._recv_counts: dict[str, int] = {}
@@ -216,6 +232,8 @@ class DicomScpReceiver:
             with self._recv_lock:
                 cnt = self._recv_counts.get(study_uid, 0) + 1
                 self._recv_counts[study_uid] = cnt
+            if self.on_progress is not None:
+                self.on_progress(min(30, 10 + cnt), f"📥 Qabul qilinmoqda ({patient_id}): {cnt} ta fayl")
             if cnt == 1 or cnt % 5 == 0:
                 self._log(f"📥 Qabul qilinmoqda: {patient_id} ({modality}) — {cnt} ta fayl")
         return 0x0000

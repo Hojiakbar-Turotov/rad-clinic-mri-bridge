@@ -15,6 +15,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from bridge.api_client import _build_multipart_stream
 from bridge.dicom_pull import StudyCompletionTracker
 from bridge.dicom_scp import DicomScpReceiver, StudyIdleTracker
 from bridge.docx_report import build_bridge_report_docx
@@ -247,7 +248,57 @@ def main() -> int:
         r_ff, _ = tracker_p.evaluate([st2, st3], now_ts=3035.0)
         assert len(r_ff) == 1 and r_ff[0]["study_uid"] == "UID_NEW2"
 
-    print("ALL RADCLINIC MRI BRIDGE V2.3.1 TESTS PASSED (CLAMP <=45MB, 2-PAGE UZ/RU DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL)!")
+        # 11) v2.4 multipart stream exact Content-Length & monotonic upload/worker progress callbacks
+        stream_zip = base / "stream_test.zip"
+        stream_zip.write_bytes(os.urandom(700 * 1024))
+        up_events: list[tuple[int, int]] = []
+        ct_hdr, total_len, body_factory = _build_multipart_stream(
+            {"organ": "pelvis", "patient_label": "TEST"},
+            "dicom_zip",
+            stream_zip,
+            "application/zip",
+            on_progress=lambda s, t: up_events.append((s, t)),
+        )
+        body_bytes = b"".join(body_factory())
+        assert ct_hdr.startswith("multipart/form-data; boundary=")
+        assert len(body_bytes) == total_len, f"Content-Length mismatch: {len(body_bytes)} != {total_len}"
+        assert b'name="dicom_zip"; filename="stream_test.zip"' in body_bytes
+        assert up_events and up_events[-1][0] == stream_zip.stat().st_size
+        assert [s for s, _ in up_events] == sorted(s for s, _ in up_events)
+
+        prog_events: list[tuple[int, str]] = []
+
+        class _ProgFakeClient:
+            def analyze_mri_zip(self, zip_path, **kwargs):
+                cb = kwargs.get("on_upload_progress")
+                if cb:
+                    cb(50, 100)
+                    cb(100, 100)
+                return {
+                    "organ": "pelvis",
+                    "dicom_index_code": "RAD-PROG01",
+                    "inference_seconds": 0.2,
+                    "credits_remaining": 17,
+                    "telegram_delivered": True,
+                    "telegram_error": "",
+                    "report_uz": "**XULOSA:** Norma.",
+                    "report_ru": "**ЗАКЛЮЧЕНИЕ:** Норма.",
+                }
+
+        res_prog = process_completed_study(
+            study_dir,
+            {"file_count": 4, "meta": {"patient_id": "P9", "patient_name": "PROG"}},
+            {"rad_api_key": "rad_live_fake", "telegram_bot_token": "", "telegram_group_id": "-100999"},
+            log_fn=lambda _: None,
+            on_progress=lambda p, m: prog_events.append((p, m)),
+            api_client=_ProgFakeClient(),
+        )
+        assert res_prog["status"] == "sent"
+        pcts = [p for p, _ in prog_events]
+        assert pcts and pcts[-1] == 100, pcts
+        assert pcts == sorted(pcts), f"Non-monotonic progress: {pcts}"
+
+    print("ALL RADCLINIC MRI BRIDGE V2.4 TESTS PASSED (CLAMP <=45MB, 2-PAGE UZ/RU DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL, LIVE PROGRESS)!")
     return 0
 
 

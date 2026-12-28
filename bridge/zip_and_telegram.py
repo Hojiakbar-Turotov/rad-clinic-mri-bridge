@@ -5,7 +5,7 @@ import re
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -24,19 +24,30 @@ def _is_dicom_payload_file(path: Path) -> bool:
     return path.suffix.lower() not in {".docx", ".doc", ".pdf", ".txt", ".json"}
 
 
-def build_single_study_zip(study_dir: Path | str, out_zip: Path | str) -> Path:
+def build_single_study_zip(
+    study_dir: Path | str,
+    out_zip: Path | str,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Path:
     """Create a single ZIP archive containing all DICOM files in study_dir (for API upload)."""
     src = Path(study_dir)
     out = Path(out_zip)
     out.parent.mkdir(parents=True, exist_ok=True)
+    all_files: list[tuple[Path, str]] = []
+    for root, _, files in os.walk(src):
+        for fname in sorted(files):
+            fpath = Path(root) / fname
+            if not _is_dicom_payload_file(fpath):
+                continue
+            rel = str(fpath.relative_to(src)).replace("\\", "/")
+            all_files.append((fpath, rel))
+    total = len(all_files)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zf:
-        for root, _, files in os.walk(src):
-            for fname in sorted(files):
-                fpath = Path(root) / fname
-                if not _is_dicom_payload_file(fpath):
-                    continue
-                rel = str(fpath.relative_to(src)).replace("\\", "/")
-                zf.write(fpath, arcname=rel)
+        for idx, (fpath, rel) in enumerate(all_files, start=1):
+            zf.write(fpath, arcname=rel)
+            if on_progress is not None:
+                on_progress(idx, total)
     return out
 
 

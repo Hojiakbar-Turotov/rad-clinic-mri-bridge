@@ -3,15 +3,113 @@ from __future__ import annotations
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 import requests
-
-_UPLOAD_CHUNK_BYTES = 262144  # 256 KB
 
 
 def _escape_hdr_val(val: str) -> str:
     return str(val or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
+class _MultipartStreamReader:
+    """File-like streaming multipart/form-data reader with exact __len__.
+
+    Using a file-like object with __len__() ensures `requests` sends ONLY
+    `Content-Length` (and NEVER adds `Transfer-Encoding: chunked`, which
+    causes Caddy/HTTP proxies to abort with `invalid byte in chunk length`).
+    """
+
+    def __init__(
+        self,
+        prefix_bytes: bytes,
+        file_path: Path,
+        file_size: int,
+        trailer_bytes: bytes,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
+        self._prefix = prefix_bytes
+        self._prefix_pos = 0
+        self._file_path = file_path
+        self._file_size = int(file_size)
+        self._file_obj: Any = None
+        self._file_sent = 0
+        self._file_done = False
+        self._trailer = trailer_bytes
+        self._trailer_pos = 0
+        self._on_progress = on_progress
+        self._last_emit = 0.0
+        self._started_emit = False
+        self.total_len = len(prefix_bytes) + self._file_size + len(trailer_bytes)
+
+    def __len__(self) -> int:
+        return self.total_len
+
+    def read(self, amt: int = -1) -> bytes:
+        want = -1 if amt is None else int(amt)
+        chunks: list[bytes] = []
+        remaining = want
+
+        # 1) Prefix (form fields + file part header)
+        if self._prefix_pos < len(self._prefix):
+            if remaining < 0:
+                chunks.append(self._prefix[self._prefix_pos :])
+                self._prefix_pos = len(self._prefix)
+            else:
+                take = self._prefix[self._prefix_pos : self._prefix_pos + remaining]
+                chunks.append(take)
+                self._prefix_pos += len(take)
+                remaining -= len(take)
+                if remaining <= 0:
+                    return b"".join(chunks)
+
+        # 2) File body (streamed from disk in requested chunk sizes)
+        if not self._file_done:
+            if self._file_obj is None:
+                self._file_obj = open(self._file_path, "rb")
+                if self._on_progress is not None and not self._started_emit:
+                    self._started_emit = True
+                    self._on_progress(0, self._file_size)
+            data = self._file_obj.read() if remaining < 0 else self._file_obj.read(remaining)
+            if data:
+                chunks.append(data)
+                self._file_sent += len(data)
+                if remaining >= 0:
+                    remaining -= len(data)
+                now = time.monotonic()
+                if self._on_progress is not None and (
+                    (now - self._last_emit) >= 0.25 or self._file_sent >= self._file_size
+                ):
+                    self._last_emit = now
+                    self._on_progress(self._file_sent, self._file_size)
+                if remaining == 0:
+                    return b"".join(chunks)
+            else:
+                self._file_done = True
+                self.close()
+                if self._on_progress is not None and self._file_sent < self._file_size:
+                    self._on_progress(self._file_size, self._file_size)
+
+        # 3) Closing multipart boundary trailer
+        if self._trailer_pos < len(self._trailer):
+            if remaining < 0:
+                chunks.append(self._trailer[self._trailer_pos :])
+                self._trailer_pos = len(self._trailer)
+            else:
+                take = self._trailer[self._trailer_pos : self._trailer_pos + remaining]
+                chunks.append(take)
+                self._trailer_pos += len(take)
+
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        fh = self._file_obj
+        self._file_obj = None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 def _build_multipart_stream(
@@ -20,8 +118,8 @@ def _build_multipart_stream(
     file_path: Path,
     content_type: str,
     on_progress: Callable[[int, int], None] | None = None,
-) -> tuple[str, int, Callable[[], Iterator[bytes]]]:
-    """Build an RFC 7578 streaming multipart/form-data body with exact Content-Length."""
+) -> tuple[str, int, _MultipartStreamReader]:
+    """Build an RFC 7578 streaming multipart/form-data reader with exact Content-Length."""
     boundary = f"----RadBridge{uuid.uuid4().hex}"
     parts_prefix: list[bytes] = []
     for k, v in fields.items():
@@ -40,35 +138,18 @@ def _build_multipart_stream(
         f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_name}"\r\n'
         f"Content-Type: {content_type}\r\n\r\n"
     ).encode("utf-8")
-    trailer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    prefix_bytes = b"".join(parts_prefix) + file_header
+    trailer_bytes = f"\r\n--{boundary}--\r\n".encode("utf-8")
     file_size = file_path.stat().st_size
-    total_len = sum(len(p) for p in parts_prefix) + len(file_header) + file_size + len(trailer)
     ct_header = f"multipart/form-data; boundary={boundary}"
-
-    def _iter_body() -> Iterator[bytes]:
-        for p in parts_prefix:
-            yield p
-        yield file_header
-        sent = 0
-        last_emit = 0.0
-        if on_progress is not None:
-            on_progress(0, file_size)
-        with open(file_path, "rb") as f:
-            while True:
-                chunk = f.read(_UPLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                yield chunk
-                sent += len(chunk)
-                now = time.monotonic()
-                if on_progress is not None and ((now - last_emit) >= 0.25 or sent >= file_size):
-                    last_emit = now
-                    on_progress(sent, file_size)
-        if on_progress is not None and sent < file_size:
-            on_progress(file_size, file_size)
-        yield trailer
-
-    return ct_header, total_len, _iter_body
+    reader = _MultipartStreamReader(
+        prefix_bytes,
+        file_path,
+        file_size,
+        trailer_bytes,
+        on_progress=on_progress,
+    )
+    return ct_header, reader.total_len, reader
 
 
 class ApiStandbyError(RuntimeError):
@@ -158,7 +239,7 @@ class RadAssistantApiClient:
         if int(file_count or 0) > 0:
             form_data["file_count"] = str(int(file_count))
 
-        ct_hdr, total_len, body_factory = _build_multipart_stream(
+        ct_hdr, _total_len, reader = _build_multipart_stream(
             form_data,
             "dicom_zip",
             zp,
@@ -168,14 +249,16 @@ class RadAssistantApiClient:
         hdrs = {
             **self._headers(),
             "Content-Type": ct_hdr,
-            "Content-Length": str(total_len),
         }
-        r = requests.post(
-            f"{self.base_url}/api/v1/mri/analyze",
-            headers=hdrs,
-            data=body_factory(),
-            timeout=self.timeout,
-        )
+        try:
+            r = requests.post(
+                f"{self.base_url}/api/v1/mri/analyze",
+                headers=hdrs,
+                data=reader,
+                timeout=self.timeout,
+            )
+        finally:
+            reader.close()
         if r.status_code in (401, 402, 403):
             detail = ""
             try:

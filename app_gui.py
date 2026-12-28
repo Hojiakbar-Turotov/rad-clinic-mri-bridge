@@ -137,7 +137,7 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4.1)")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4.2)")
         self.geometry("820x835")
         self._win_icon_photo: Any = None
         try:

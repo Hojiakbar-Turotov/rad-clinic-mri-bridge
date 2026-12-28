@@ -248,23 +248,52 @@ def main() -> int:
         r_ff, _ = tracker_p.evaluate([st2, st3], now_ts=3035.0)
         assert len(r_ff) == 1 and r_ff[0]["study_uid"] == "UID_NEW2"
 
-        # 11) v2.4 multipart stream exact Content-Length & monotonic upload/worker progress callbacks
+        # 11) v2.4.2 file-like _MultipartStreamReader sends ONLY Content-Length (NO Transfer-Encoding: chunked!)
+        import requests
         stream_zip = base / "stream_test.zip"
         stream_zip.write_bytes(os.urandom(700 * 1024))
         up_events: list[tuple[int, int]] = []
-        ct_hdr, total_len, body_factory = _build_multipart_stream(
+        ct_hdr, total_len, reader = _build_multipart_stream(
             {"organ": "pelvis", "patient_label": "TEST"},
             "dicom_zip",
             stream_zip,
             "application/zip",
             on_progress=lambda s, t: up_events.append((s, t)),
         )
-        body_bytes = b"".join(body_factory())
+        assert len(reader) == total_len
+        chunks: list[bytes] = []
+        try:
+            while True:
+                blk = reader.read(8192)
+                if not blk:
+                    break
+                chunks.append(blk)
+        finally:
+            reader.close()
+        body_bytes = b"".join(chunks)
         assert ct_hdr.startswith("multipart/form-data; boundary=")
         assert len(body_bytes) == total_len, f"Content-Length mismatch: {len(body_bytes)} != {total_len}"
         assert b'name="dicom_zip"; filename="stream_test.zip"' in body_bytes
         assert up_events and up_events[-1][0] == stream_zip.stat().st_size
         assert [s for s, _ in up_events] == sorted(s for s, _ in up_events)
+
+        ct_hdr2, total_len2, reader2 = _build_multipart_stream(
+            {"organ": "pelvis"},
+            "dicom_zip",
+            stream_zip,
+            "application/zip",
+        )
+        try:
+            prep = requests.Request(
+                "POST",
+                "https://rad-assistant.uz/api/v1/mri/analyze",
+                headers={"Content-Type": ct_hdr2},
+                data=reader2,
+            ).prepare()
+            assert "Transfer-Encoding" not in prep.headers, f"Unexpected Transfer-Encoding: {prep.headers}"
+            assert prep.headers.get("Content-Length") == str(total_len2), prep.headers
+        finally:
+            reader2.close()
 
         prog_events: list[tuple[int, str]] = []
 

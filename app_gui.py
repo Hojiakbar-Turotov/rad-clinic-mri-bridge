@@ -16,11 +16,19 @@ from typing import Any
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "config.json"
 EXAMPLE_PATH = ROOT_DIR / "config.example.json"
+STATE_PATH = ROOT_DIR / "processed_studies.json"
 
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from bridge.api_client import RadAssistantApiClient
+from bridge.dicom_pull import (
+    MriAutoPuller,
+    query_mri_studies,
+    retrieve_study_cget,
+    retrieve_study_cmove,
+    test_mri_connection,
+)
 from bridge.dicom_scp import DicomScpReceiver
 from bridge.security import (
     MASK_PLACEHOLDER,
@@ -51,7 +59,7 @@ def load_cfg() -> dict[str, Any]:
     if src.is_file():
         data = json.loads(src.read_text(encoding="utf-8-sig"))
     data.setdefault("ae_title", "RAD_BRIDGE")
-    data.setdefault("port", 11112)
+    data.setdefault("port", 11115)
     data.setdefault("idle_timeout_seconds", 45)
     data.setdefault("incoming_dir", str(ROOT_DIR / "incoming"))
     data.setdefault("reject_ct", True)
@@ -63,6 +71,15 @@ def load_cfg() -> dict[str, Any]:
     data.setdefault("telegram_group_id", "")
     data.setdefault("telegram_api_base", DEFAULT_TG_API_BASE)
     data.setdefault("max_tg_part_mb", 45)
+    data.setdefault("auto_pull_enabled", True)
+    data.setdefault("mri_host", "")
+    data.setdefault("mri_port", 104)
+    data.setdefault("mri_ae_title", "")
+    data.setdefault("retrieve_mode", "C-GET")
+    data.setdefault("poll_interval_seconds", 30)
+    data.setdefault("study_settle_seconds", 180)
+    data.setdefault("min_series_count", 4)
+    data.setdefault("pull_existing_on_start", False)
     data.setdefault("settings_password_salt", "")
     data.setdefault("settings_password_hash", "")
     return data
@@ -82,20 +99,36 @@ def run_headless() -> int:
     if not ok_k:
         print("[BRIDGE] Kutish rejimida — DICOM fayllar qabul qilinadi va API kalit kiritilishini kutadi.", flush=True)
 
+    def _on_done(d: Path, info: dict[str, Any]) -> None:
+        process_completed_study(d, info, load_cfg(), log_fn=lambda m: print(m, flush=True))
+
     receiver = DicomScpReceiver(
         port=int(cfg["port"]),
         ae_title=str(cfg["ae_title"]),
         incoming_dir=Path(cfg["incoming_dir"]),
         idle_timeout_seconds=float(cfg["idle_timeout_seconds"]),
         reject_ct=bool(cfg.get("reject_ct", True)),
-        on_study_complete=lambda d, info: process_completed_study(d, info, load_cfg(), log_fn=lambda m: print(m, flush=True)),
+        on_study_complete=_on_done,
         on_log=lambda m: print(m, flush=True),
     )
     receiver.start()
+
+    puller: MriAutoPuller | None = None
+    if cfg.get("auto_pull_enabled", True) and str(cfg.get("mri_host") or "").strip():
+        puller = MriAutoPuller(
+            get_cfg=load_cfg,
+            on_study_ready=_on_done,
+            on_log=lambda m: print(m, flush=True),
+            state_path=STATE_PATH,
+        )
+        puller.start()
+
     try:
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
+        if puller:
+            puller.stop()
         receiver.stop()
     return 0
 
@@ -103,10 +136,11 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.2)")
-        self.geometry("780x700")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.3)")
+        self.geometry("820x780")
         self.cfg = load_cfg()
         self.receiver: DicomScpReceiver | None = None
+        self.puller: MriAutoPuller | None = None
         self._settings_locked = False
         self._tray_notified = False
         self.tray = TrayManager(
@@ -128,21 +162,21 @@ class BridgeApp(tk.Tk):
             self.after(150, self._first_run_password_setup)
 
     def _build_ui(self) -> None:
-        pad = {"padx": 8, "pady": 4}
-        top = ttk.LabelFrame(self, text="1. MRI tarmoq sozlamalari (DICOM C-STORE SCP)")
-        top.pack(fill="x", padx=10, pady=6)
+        pad = {"padx": 6, "pady": 4}
 
+        top = ttk.LabelFrame(self, text="1. MRI tarmoq qabul qilgichi (DICOM C-STORE SCP)")
+        top.pack(fill="x", padx=10, pady=5)
         ttk.Label(top, text=f"LAN IP: {get_lan_ip()}", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w", **pad)
         ttk.Label(top, text="AE Title:").grid(row=0, column=1, sticky="e", **pad)
         self.var_ae = tk.StringVar(value=str(self.cfg["ae_title"]))
-        self.ent_ae = ttk.Entry(top, textvariable=self.var_ae, width=16)
+        self.ent_ae = ttk.Entry(top, textvariable=self.var_ae, width=15)
         self.ent_ae.grid(row=0, column=2, **pad)
         ttk.Label(top, text="Port:").grid(row=0, column=3, sticky="e", **pad)
         self.var_port = tk.StringVar(value=str(self.cfg["port"]))
         self.ent_port = ttk.Entry(top, textvariable=self.var_port, width=8)
         self.ent_port.grid(row=0, column=4, **pad)
 
-        ttk.Label(top, text="Kutish vaqti (soniya):").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Label(top, text="Kutish (soniya):").grid(row=1, column=0, sticky="e", **pad)
         self.var_idle = tk.StringVar(value=str(self.cfg["idle_timeout_seconds"]))
         self.ent_idle = ttk.Entry(top, textvariable=self.var_idle, width=8)
         self.ent_idle.grid(row=1, column=1, sticky="w", **pad)
@@ -157,8 +191,42 @@ class BridgeApp(tk.Tk):
         )
         self.cmb_organ.grid(row=1, column=3, columnspan=2, sticky="w", **pad)
 
-        api = ttk.LabelFrame(self, text="2. rad-assistant.uz API (xulosa olish uchun — sotib olingan kalit)")
-        api.pack(fill="x", padx=10, pady=6)
+        pull = ttk.LabelFrame(self, text="2. MRI qurilmasidan avto-olish (C-FIND + C-GET / C-MOVE)")
+        pull.pack(fill="x", padx=10, pady=5)
+        ttk.Label(pull, text="MRI IP:").grid(row=0, column=0, sticky="e", **pad)
+        self.var_mri_host = tk.StringVar(value=str(self.cfg["mri_host"]))
+        self.ent_mri_host = ttk.Entry(pull, textvariable=self.var_mri_host, width=16)
+        self.ent_mri_host.grid(row=0, column=1, sticky="w", **pad)
+        ttk.Label(pull, text="Port:").grid(row=0, column=2, sticky="e", **pad)
+        self.var_mri_port = tk.StringVar(value=str(self.cfg["mri_port"]))
+        self.ent_mri_port = ttk.Entry(pull, textvariable=self.var_mri_port, width=7)
+        self.ent_mri_port.grid(row=0, column=3, sticky="w", **pad)
+        ttk.Label(pull, text="MRI AE:").grid(row=0, column=4, sticky="e", **pad)
+        self.var_mri_ae = tk.StringVar(value=str(self.cfg["mri_ae_title"]))
+        self.ent_mri_ae = ttk.Entry(pull, textvariable=self.var_mri_ae, width=14)
+        self.ent_mri_ae.grid(row=0, column=5, sticky="w", **pad)
+
+        ttk.Label(pull, text="Usul:").grid(row=1, column=0, sticky="e", **pad)
+        self.var_ret_mode = tk.StringVar(value=str(self.cfg["retrieve_mode"]))
+        self.cmb_ret_mode = ttk.Combobox(pull, textvariable=self.var_ret_mode, values=["C-GET", "C-MOVE"], width=10, state="readonly")
+        self.cmb_ret_mode.grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(pull, text="Yakunlash (s):").grid(row=1, column=2, sticky="e", **pad)
+        self.var_settle = tk.StringVar(value=str(self.cfg["study_settle_seconds"]))
+        self.ent_settle = ttk.Entry(pull, textvariable=self.var_settle, width=7)
+        self.ent_settle.grid(row=1, column=3, sticky="w", **pad)
+        ttk.Label(pull, text="Min seriya:").grid(row=1, column=4, sticky="e", **pad)
+        self.var_min_ser = tk.StringVar(value=str(self.cfg["min_series_count"]))
+        self.ent_min_ser = ttk.Entry(pull, textvariable=self.var_min_ser, width=6)
+        self.ent_min_ser.grid(row=1, column=5, sticky="w", **pad)
+
+        self.var_auto_pull = tk.BooleanVar(value=bool(self.cfg.get("auto_pull_enabled", True)))
+        self.chk_auto_pull = ttk.Checkbutton(pull, text="Avto-olish yoqiq (tekshiruv yakunlangach)", variable=self.var_auto_pull)
+        self.chk_auto_pull.grid(row=2, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Button(pull, text="🔍 MRI ni tekshirish", command=self._check_mri).grid(row=2, column=3, columnspan=2, sticky="e", **pad)
+        ttk.Button(pull, text="📥 Bugungi MRT lar", command=self._open_today_mri_picker).grid(row=2, column=5, sticky="w", **pad)
+
+        api = ttk.LabelFrame(self, text="3. rad-assistant.uz API (xulosa olish uchun — sotib olingan kalit)")
+        api.pack(fill="x", padx=10, pady=5)
         ttk.Label(api, text="API URL:").grid(row=0, column=0, sticky="e", **pad)
         self.var_api_url = tk.StringVar(value=str(self.cfg["rad_api_url"]))
         self.ent_api_url = ttk.Entry(api, textvariable=self.var_api_url, width=48)
@@ -169,8 +237,8 @@ class BridgeApp(tk.Tk):
         self.ent_api_key.grid(row=1, column=1, sticky="w", **pad)
         ttk.Button(api, text="🔑 API kalitni tekshirish", command=self._check_api).grid(row=1, column=2, **pad)
 
-        tg = ttk.LabelFrame(self, text="3. Telegram guruh (Server orqali 2 GB gacha 1 ta yaxlit ZIP + Word .docx)")
-        tg.pack(fill="x", padx=10, pady=6)
+        tg = ttk.LabelFrame(self, text="4. Telegram guruh (Server orqali 2 GB gacha 1 ta yaxlit ZIP + Word .docx)")
+        tg.pack(fill="x", padx=10, pady=5)
         ttk.Label(tg, text="Guruh ID:").grid(row=0, column=0, sticky="e", **pad)
         self.var_tg_group = tk.StringVar(value=str(self.cfg["telegram_group_id"]))
         self.ent_tg_group = ttk.Entry(tg, textvariable=self.var_tg_group, width=28)
@@ -196,14 +264,14 @@ class BridgeApp(tk.Tk):
         self.btn_change_pw.pack(side="left", padx=4)
 
         btns_row2 = ttk.Frame(self)
-        btns_row2.pack(fill="x", padx=10, pady=(2, 6))
+        btns_row2.pack(fill="x", padx=10, pady=(2, 5))
         ttk.Button(btns_row2, text="🔄 Mavjud papkani yuborish", command=self._process_existing_folder).pack(side="left", padx=4)
         ttk.Button(btns_row2, text="📂 Qabul qilingan papka", command=self._open_incoming).pack(side="left", padx=4)
         ttk.Button(btns_row2, text="⬇️ Fonga yashirish", command=self._hide_to_tray).pack(side="left", padx=4)
 
         log_box = ttk.LabelFrame(self, text="Jonli jurnal")
-        log_box.pack(fill="both", expand=True, padx=10, pady=6)
-        self.log_text = scrolledtext.ScrolledText(log_box, height=13, state="disabled", font=("Consolas", 9))
+        log_box.pack(fill="both", expand=True, padx=10, pady=5)
+        self.log_text = scrolledtext.ScrolledText(log_box, height=11, state="disabled", font=("Consolas", 9))
         self.log_text.pack(fill="both", expand=True, padx=6, pady=6)
 
     def _log(self, msg: str) -> None:
@@ -347,12 +415,30 @@ class BridgeApp(tk.Tk):
 
     def _set_locked(self, locked: bool) -> None:
         self._settings_locked = bool(locked)
-        entries = (self.ent_ae, self.ent_port, self.ent_idle, self.ent_api_url, self.ent_api_key, self.ent_tg_group)
+        entries = (
+            self.ent_ae,
+            self.ent_port,
+            self.ent_idle,
+            self.ent_mri_host,
+            self.ent_mri_port,
+            self.ent_mri_ae,
+            self.ent_settle,
+            self.ent_min_ser,
+            self.ent_api_url,
+            self.ent_api_key,
+            self.ent_tg_group,
+        )
         if self._settings_locked:
             self.var_ae.set(MASK_PLACEHOLDER)
             self.var_port.set(MASK_PLACEHOLDER)
             self.var_idle.set(MASK_PLACEHOLDER)
             self.var_organ.set(MASK_PLACEHOLDER)
+            self.var_mri_host.set(MASK_PLACEHOLDER)
+            self.var_mri_port.set(MASK_PLACEHOLDER)
+            self.var_mri_ae.set(MASK_PLACEHOLDER)
+            self.var_ret_mode.set(MASK_PLACEHOLDER)
+            self.var_settle.set(MASK_PLACEHOLDER)
+            self.var_min_ser.set(MASK_PLACEHOLDER)
             self.var_api_url.set(MASK_PLACEHOLDER)
             self.var_api_key.set(MASK_PLACEHOLDER)
             self.var_tg_group.set(MASK_PLACEHOLDER)
@@ -360,6 +446,8 @@ class BridgeApp(tk.Tk):
                 ent.configure(state="readonly")
             self.ent_api_key.configure(show="*")
             self.cmb_organ.configure(state="disabled")
+            self.cmb_ret_mode.configure(state="disabled")
+            self.chk_auto_pull.configure(state="disabled")
             self.btn_save.configure(state="disabled")
             self.btn_change_pw.configure(state="disabled")
             self.btn_unlock.configure(text="🔓 Tahrirlash (Parol)")
@@ -369,9 +457,16 @@ class BridgeApp(tk.Tk):
             )
         else:
             self.var_ae.set(str(self.cfg.get("ae_title") or "RAD_BRIDGE"))
-            self.var_port.set(str(self.cfg.get("port") or 11112))
+            self.var_port.set(str(self.cfg.get("port") or 11115))
             self.var_idle.set(str(self.cfg.get("idle_timeout_seconds") or 45))
             self.var_organ.set(str(self.cfg.get("organ") or "auto"))
+            self.var_mri_host.set(str(self.cfg.get("mri_host") or ""))
+            self.var_mri_port.set(str(self.cfg.get("mri_port") or 104))
+            self.var_mri_ae.set(str(self.cfg.get("mri_ae_title") or ""))
+            self.var_ret_mode.set(str(self.cfg.get("retrieve_mode") or "C-GET"))
+            self.var_settle.set(str(self.cfg.get("study_settle_seconds") or 180))
+            self.var_min_ser.set(str(self.cfg.get("min_series_count") or 4))
+            self.var_auto_pull.set(bool(self.cfg.get("auto_pull_enabled", True)))
             self.var_api_url.set(str(self.cfg.get("rad_api_url") or "https://rad-assistant.uz"))
             self.var_api_key.set(str(self.cfg.get("rad_api_key") or ""))
             self.var_tg_group.set(str(self.cfg.get("telegram_group_id") or ""))
@@ -379,6 +474,8 @@ class BridgeApp(tk.Tk):
                 ent.configure(state="normal")
             self.ent_api_key.configure(show="")
             self.cmb_organ.configure(state="readonly")
+            self.cmb_ret_mode.configure(state="readonly")
+            self.chk_auto_pull.configure(state="normal")
             self.btn_save.configure(state="normal")
             self.btn_change_pw.configure(state="normal")
             self.btn_unlock.configure(text="🔒 Qulflash")
@@ -417,9 +514,16 @@ class BridgeApp(tk.Tk):
         updated.update(
             {
                 "ae_title": self.var_ae.get().strip() or "RAD_BRIDGE",
-                "port": int(self.var_port.get().strip() or 11112),
+                "port": int(self.var_port.get().strip() or 11115),
                 "idle_timeout_seconds": float(self.var_idle.get().strip() or 45),
                 "organ": self.var_organ.get().strip() or "auto",
+                "mri_host": self.var_mri_host.get().strip(),
+                "mri_port": int(self.var_mri_port.get().strip() or 104),
+                "mri_ae_title": self.var_mri_ae.get().strip(),
+                "retrieve_mode": self.var_ret_mode.get().strip().upper() or "C-GET",
+                "study_settle_seconds": float(self.var_settle.get().strip() or 180),
+                "min_series_count": max(1, int(self.var_min_ser.get().strip() or 4)),
+                "auto_pull_enabled": bool(self.var_auto_pull.get()),
                 "rad_api_url": self.var_api_url.get().strip() or "https://rad-assistant.uz",
                 "rad_api_key": self.var_api_key.get().strip(),
                 "telegram_bot_token": "",
@@ -446,6 +550,144 @@ class BridgeApp(tk.Tk):
             self._set_locked(True)
             self._log("🔒 Sozlamalar avtomatik qulflandi (****).")
         return dict(self.cfg)
+
+    def _check_mri(self) -> None:
+        cfg = self._get_effective_cfg()
+
+        def _go() -> None:
+            ok, msg, _ = test_mri_connection(
+                cfg.get("mri_host", ""),
+                int(cfg.get("mri_port") or 104),
+                cfg.get("mri_ae_title", ""),
+                cfg.get("ae_title", "RAD_BRIDGE"),
+            )
+            self._log(msg if ok else f"❌ {msg}")
+
+        threading.Thread(target=_go, daemon=True).start()
+
+    def _open_today_mri_picker(self) -> None:
+        cfg = self._get_effective_cfg()
+        if not str(cfg.get("mri_host") or "").strip() or not str(cfg.get("mri_ae_title") or "").strip():
+            messagebox.showwarning("Diqqat", "Avval MRI IP va AE Title ni kiriting.", parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title("📥 Bugungi MRT lar (MRI qurilmasidan)")
+        win.transient(self)
+        self._center_modal(win, 740, 420)
+
+        lbl = ttk.Label(win, text="⏳ MRI dan bugungi tekshiruvlar olinmoqda...")
+        lbl.pack(padx=12, pady=(10, 4), anchor="w")
+
+        cols = ("date", "time", "pid", "desc", "series", "inst")
+        tree = ttk.Treeview(win, columns=cols, show="headings", height=12)
+        for cid, txt, w in (
+            ("date", "Sana", 90),
+            ("time", "Vaqt", 75),
+            ("pid", "ID", 110),
+            ("desc", "Tekshiruv", 220),
+            ("series", "Seriya", 70),
+            ("inst", "Fayl", 70),
+        ):
+            tree.heading(cid, text=txt)
+            tree.column(cid, width=w, anchor="w")
+        tree.pack(fill="both", expand=True, padx=12, pady=6)
+
+        studies_map: dict[str, dict[str, Any]] = {}
+
+        def _pull_selected() -> None:
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo("Tanlang", "Ro‘yxatdan bitta MRT ni tanlang.", parent=win)
+                return
+            st = studies_map.get(sel[0])
+            if not st:
+                return
+            uid = st["study_uid"]
+            pid = st.get("patient_id") or uid[-8:]
+            mode = str(cfg.get("retrieve_mode") or "C-GET").strip().upper()
+            win.destroy()
+
+            def _do_pull() -> None:
+                try:
+                    if mode == "C-MOVE":
+                        ok, msg = retrieve_study_cmove(
+                            cfg["mri_host"],
+                            int(cfg["mri_port"]),
+                            cfg["mri_ae_title"],
+                            cfg["ae_title"],
+                            cfg["ae_title"],
+                            uid,
+                            on_log=self._log,
+                        )
+                        self._log(msg if ok else f"❌ {msg}")
+                    else:
+                        self._log(f"📥 Qo‘lda yuklanmoqda ({pid})...")
+                        res = retrieve_study_cget(
+                            cfg["mri_host"],
+                            int(cfg["mri_port"]),
+                            cfg["mri_ae_title"],
+                            cfg["ae_title"],
+                            uid,
+                            Path(cfg["incoming_dir"]),
+                            reject_ct=bool(cfg.get("reject_ct", True)),
+                            on_log=self._log,
+                        )
+                        if res.get("ok"):
+                            info = {
+                                "study_uid": uid,
+                                "study_dir": res["study_dir"],
+                                "file_count": res["file_count"],
+                                "meta": res.get("meta") or st,
+                            }
+                            process_completed_study(res["study_dir"], info, cfg, log_fn=self._log)
+                        else:
+                            self._log(f"❌ C-GET bo‘sh ({pid}): {res.get('error')}")
+                except Exception as exc:
+                    self._log(f"❌ Yuklash xatosi ({pid}): {exc}")
+
+            threading.Thread(target=_do_pull, daemon=True).start()
+
+        btn_f = ttk.Frame(win)
+        btn_f.pack(fill="x", padx=12, pady=(0, 10))
+        ttk.Button(btn_f, text="⬇️ Tanlangan MRT ni olish va yuborish", command=_pull_selected).pack(side="left", padx=4)
+        ttk.Button(btn_f, text="Yopish", command=win.destroy).pack(side="right", padx=4)
+
+        def _fetch() -> None:
+            try:
+                rows = query_mri_studies(
+                    cfg["mri_host"],
+                    int(cfg["mri_port"]),
+                    cfg["mri_ae_title"],
+                    cfg["ae_title"],
+                    days_back=0,
+                )
+
+                def _fill() -> None:
+                    lbl.configure(text=f"Bugun MRI da topildi: {len(rows)} ta MRT")
+                    for i, st in enumerate(rows):
+                        iid = f"s{i}"
+                        studies_map[iid] = st
+                        t_raw = str(st.get("study_time") or "").split(".")[0]
+                        t_fmt = f"{t_raw[:2]}:{t_raw[2:4]}" if len(t_raw) >= 4 else t_raw
+                        tree.insert(
+                            "",
+                            "end",
+                            iid=iid,
+                            values=(
+                                st.get("study_date", ""),
+                                t_fmt,
+                                st.get("patient_id", ""),
+                                st.get("study_desc", ""),
+                                st.get("num_series", 0),
+                                st.get("num_instances", 0),
+                            ),
+                        )
+
+                self.after(0, _fill)
+            except Exception as exc:
+                self.after(0, lambda: lbl.configure(text=f"❌ Xato: {exc}"))
+
+        threading.Thread(target=_fetch, daemon=True).start()
 
     def _check_api(self) -> None:
         cfg = self._get_effective_cfg()
@@ -513,26 +755,45 @@ class BridgeApp(tk.Tk):
                     save_cfg(self.cfg)
                     if has_settings_password(self.cfg):
                         self._set_locked(True)
+
+                def _on_ready(d: Path, info: dict[str, Any]) -> None:
+                    threading.Thread(
+                        target=process_completed_study,
+                        args=(d, info, load_cfg()),
+                        kwargs={"log_fn": self._log},
+                        daemon=True,
+                    ).start()
+
                 self.receiver = DicomScpReceiver(
                     port=int(cfg["port"]),
                     ae_title=str(cfg["ae_title"]),
                     incoming_dir=Path(cfg["incoming_dir"]),
                     idle_timeout_seconds=float(cfg["idle_timeout_seconds"]),
                     reject_ct=bool(cfg.get("reject_ct", True)),
-                    on_study_complete=lambda d, info: threading.Thread(
-                        target=process_completed_study,
-                        args=(d, info, load_cfg()),
-                        kwargs={"log_fn": self._log},
-                        daemon=True,
-                    ).start(),
+                    on_study_complete=_on_ready,
                     on_log=self._log,
                 )
                 self.receiver.start()
+
+                if cfg.get("auto_pull_enabled", True) and str(cfg.get("mri_host") or "").strip() and str(cfg.get("mri_ae_title") or "").strip():
+                    self.puller = MriAutoPuller(
+                        get_cfg=load_cfg,
+                        on_study_ready=_on_ready,
+                        on_log=self._log,
+                        state_path=STATE_PATH,
+                    )
+                    self.puller.start()
                 self.btn_toggle.configure(text="⏹ Serverni to‘xtatish")
             except Exception as exc:
                 messagebox.showerror("Xato", str(exc))
+                if self.puller:
+                    self.puller.stop()
+                    self.puller = None
                 self.receiver = None
         else:
+            if self.puller is not None:
+                self.puller.stop()
+                self.puller = None
             self.receiver.stop()
             self.receiver = None
             self.btn_toggle.configure(text="▶ Serverni yoqish")
@@ -561,6 +822,12 @@ class BridgeApp(tk.Tk):
         self._force_exit()
 
     def _force_exit(self) -> None:
+        if self.puller is not None:
+            try:
+                self.puller.stop()
+            except Exception:
+                pass
+            self.puller = None
         if self.receiver is not None:
             try:
                 self.receiver.stop()
@@ -572,7 +839,7 @@ class BridgeApp(tk.Tk):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="RadClinic MRI Bridge (Windows DICOM SCP -> API -> Telegram)")
+    parser = argparse.ArgumentParser(description="RadClinic MRI Bridge (Windows DICOM SCP + Auto-Pull -> API -> Telegram)")
     parser.add_argument("--headless", action="store_true", help="Run without GUI window.")
     args = parser.parse_args()
     if args.headless:

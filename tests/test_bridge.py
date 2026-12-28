@@ -15,6 +15,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from bridge.dicom_pull import StudyCompletionTracker
 from bridge.dicom_scp import DicomScpReceiver, StudyIdleTracker
 from bridge.docx_report import build_bridge_report_docx
 from bridge.security import (
@@ -200,7 +201,45 @@ def main() -> int:
         icon_img = create_tray_icon_image()
         assert icon_img.size == (64, 64) and icon_img.mode == "RGBA"
 
-    print("ALL RADCLINIC MRI BRIDGE V2.2 TESTS PASSED (CLAMP <=45MB, DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD)!")
+        # 10) v2.3 3-layer StudyCompletionTracker tests
+        state_file = base / "processed_studies.json"
+        tracker_p = StudyCompletionTracker(
+            state_path=state_file,
+            min_series_count=4,
+            study_settle_seconds=180.0,
+            fast_finish_seconds=30.0,
+        )
+        # Seed existing morning exam -> never auto-pulled
+        old_st = {"study_uid": "UID_OLD", "patient_id": "OLD1", "study_date": "20261228", "study_time": "080000", "num_series": 16, "num_instances": 30}
+        assert tracker_p.seed_existing([old_st]) == 1
+        r0, _ = tracker_p.evaluate([old_st], now_ts=1000.0)
+        assert r0 == []
+
+        # Localizer-only (<4 series) ignored
+        loc_st = {"study_uid": "UID_NEW1", "patient_id": "P100", "study_date": "20261228", "study_time": "100000", "num_series": 2, "num_instances": 10}
+        assert tracker_p.evaluate([old_st, loc_st], now_ts=1000.0)[0] == []
+
+        # Active scan grows -> timer resets, NOT pulled early
+        scan_a = {**loc_st, "num_series": 8, "num_instances": 18}
+        assert tracker_p.evaluate([old_st, scan_a], now_ts=1000.0)[0] == []
+        scan_b = {**loc_st, "num_series": 12, "num_instances": 25}
+        assert tracker_p.evaluate([old_st, scan_b], now_ts=1120.0)[0] == []
+        assert tracker_p.evaluate([old_st, scan_b], now_ts=1250.0)[0] == []  # only 130s stable
+
+        # Stable for >= 180s -> confirmed complete & pulled!
+        r_done, _ = tracker_p.evaluate([old_st, scan_b], now_ts=1305.0)
+        assert len(r_done) == 1 and r_done[0]["study_uid"] == "UID_NEW1"
+        tracker_p.mark_done("UID_NEW1", scan_b)
+        assert tracker_p.evaluate([old_st, scan_b], now_ts=2000.0)[0] == []  # never double-pulled!
+
+        # Next-patient fast-finish (30s) on UID_NEW2 when UID_NEW3 starts
+        st2 = {"study_uid": "UID_NEW2", "patient_id": "P200", "study_date": "20261228", "study_time": "110000", "num_series": 10, "num_instances": 20}
+        st3 = {"study_uid": "UID_NEW3", "patient_id": "P300", "study_date": "20261228", "study_time": "111500", "num_series": 3, "num_instances": 8}
+        assert tracker_p.evaluate([st2], now_ts=3000.0)[0] == []
+        r_ff, _ = tracker_p.evaluate([st2, st3], now_ts=3035.0)
+        assert len(r_ff) == 1 and r_ff[0]["study_uid"] == "UID_NEW2"
+
+    print("ALL RADCLINIC MRI BRIDGE V2.3 TESTS PASSED (CLAMP <=45MB, DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL)!")
     return 0
 
 

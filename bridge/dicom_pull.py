@@ -1,0 +1,635 @@
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import pydicom
+from pydicom.dataset import Dataset
+from pynetdicom import AE, ALL_TRANSFER_SYNTAXES, build_role, evt
+from pynetdicom.sop_class import (
+    StudyRootQueryRetrieveInformationModelFind,
+    StudyRootQueryRetrieveInformationModelGet,
+    StudyRootQueryRetrieveInformationModelMove,
+    Verification,
+)
+
+MR_GET_SOP_CLASSES: tuple[str, ...] = (
+    "1.2.840.10008.5.1.4.1.1.4",     # MR Image Storage
+    "1.2.840.10008.5.1.4.1.1.4.1",   # Enhanced MR Image Storage
+    "1.2.840.10008.5.1.4.1.1.4.3",   # Enhanced MR Color Image Storage
+    "1.2.840.10008.5.1.4.1.1.4.2",   # MR Spectroscopy Storage
+    "1.2.840.10008.5.1.4.1.1.88.11", # Basic Text SR
+    "1.2.840.10008.5.1.4.1.1.88.22", # Enhanced SR
+    "1.2.840.10008.5.1.4.1.1.88.33", # Comprehensive SR
+    "1.2.840.10008.5.1.4.1.1.11.1",  # Grayscale Softcopy Presentation State
+    "1.2.840.10008.5.1.4.1.1.7",     # Secondary Capture
+)
+
+SILENT_HELPER_MODALITIES = {"SR", "PR", "KO", "OT", "SC", "SEG", "REG"}
+
+
+def _safe_name(val: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(val or "").strip()).strip("_")
+    return cleaned[:48] or "ANON"
+
+
+def _parse_int(val: Any, default: int = 0) -> int:
+    try:
+        s = str(val or "").strip()
+        if not s:
+            return default
+        return int(float(s))
+    except (TypeError, ValueError):
+        return default
+
+
+def _study_sort_key(study: dict[str, Any]) -> tuple[str, str]:
+    d = re.sub(r"\D+", "", str(study.get("study_date") or ""))[:8]
+    t = re.sub(r"\D+", "", str(study.get("study_time") or ""))[:6].ljust(6, "0")
+    return d, t
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def query_mri_studies(
+    host: str,
+    port: int,
+    remote_ae: str,
+    local_ae: str,
+    *,
+    days_back: int = 0,
+    timeout: int = 12,
+) -> list[dict[str, Any]]:
+    """Query MR studies from an MRI scanner / PACS via DICOM C-FIND (Study Root)."""
+    host = str(host or "").strip()
+    remote_ae = str(remote_ae or "").strip()
+    local_ae = str(local_ae or "RAD_BRIDGE").strip() or "RAD_BRIDGE"
+    if not host or not remote_ae:
+        raise ValueError("MRI IP va AE Title ko‘rsatilmagan.")
+
+    ae = AE(ae_title=local_ae[:16])
+    ae.acse_timeout = timeout
+    ae.dimse_timeout = timeout
+    ae.network_timeout = timeout
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelFind)
+
+    today = date.today()
+    if days_back > 0:
+        start_d = (today - timedelta(days=int(days_back))).strftime("%Y%m%d")
+        date_query = f"{start_d}-{today.strftime('%Y%m%d')}"
+    else:
+        date_query = today.strftime("%Y%m%d")
+
+    assoc = ae.associate(host, int(port), ae_title=remote_ae[:16])
+    if not assoc.is_established:
+        raise ConnectionError(f"MRI ({host}:{port}, AE={remote_ae}) bilan DICOM aloqa o‘rnatilmadi.")
+
+    studies: list[dict[str, Any]] = []
+    try:
+        ds = Dataset()
+        ds.QueryRetrieveLevel = "STUDY"
+        ds.StudyDate = date_query
+        ds.StudyTime = ""
+        ds.ModalitiesInStudy = "MR"
+        ds.StudyInstanceUID = ""
+        ds.PatientID = ""
+        ds.PatientName = ""
+        ds.StudyDescription = ""
+        ds.NumberOfStudyRelatedSeries = ""
+        ds.NumberOfStudyRelatedInstances = ""
+
+        for status, ident in assoc.send_c_find(ds, StudyRootQueryRetrieveInformationModelFind):
+            if status and status.Status in (0xFF00, 0xFF01) and ident is not None:
+                uid = str(getattr(ident, "StudyInstanceUID", "") or "").strip()
+                if not uid:
+                    continue
+                studies.append(
+                    {
+                        "study_uid": uid,
+                        "patient_id": str(getattr(ident, "PatientID", "") or "UNKNOWN").strip(),
+                        "patient_name": str(getattr(ident, "PatientName", "") or "UNKNOWN").strip(),
+                        "study_date": str(getattr(ident, "StudyDate", "") or "").strip(),
+                        "study_time": str(getattr(ident, "StudyTime", "") or "").strip(),
+                        "study_desc": str(getattr(ident, "StudyDescription", "") or "").strip(),
+                        "num_series": _parse_int(getattr(ident, "NumberOfStudyRelatedSeries", 0)),
+                        "num_instances": _parse_int(getattr(ident, "NumberOfStudyRelatedInstances", 0)),
+                    }
+                )
+    finally:
+        if assoc.is_established:
+            assoc.release()
+
+    studies.sort(key=_study_sort_key, reverse=True)
+    return studies
+
+
+def test_mri_connection(
+    host: str,
+    port: int,
+    remote_ae: str,
+    local_ae: str,
+    *,
+    timeout: int = 10,
+) -> tuple[bool, str, int]:
+    """Run C-ECHO + today's MR C-FIND against the MRI scanner."""
+    host = str(host or "").strip()
+    remote_ae = str(remote_ae or "").strip()
+    local_ae = str(local_ae or "RAD_BRIDGE").strip() or "RAD_BRIDGE"
+    if not host or not remote_ae:
+        return False, "MRI IP va AE Title kiriting.", 0
+
+    ae = AE(ae_title=local_ae[:16])
+    ae.acse_timeout = timeout
+    ae.dimse_timeout = timeout
+    ae.network_timeout = timeout
+    ae.add_requested_context(Verification)
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelFind)
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelGet)
+
+    try:
+        assoc = ae.associate(host, int(port), ae_title=remote_ae[:16])
+        if not assoc.is_established:
+            return False, f"Ulanmadi: {host}:{port} (AE={remote_ae}). IP/port yoki AE Title ni tekshiring.", 0
+        try:
+            st = assoc.send_c_echo()
+            echo_ok = bool(st and st.Status == 0x0000)
+            cget_ok = any(
+                str(cx.abstract_syntax) == str(StudyRootQueryRetrieveInformationModelGet)
+                for cx in assoc.accepted_contexts
+            )
+        finally:
+            if assoc.is_established:
+                assoc.release()
+        if not echo_ok:
+            return False, "C-ECHO muvaffaqiyatsiz.", 0
+        studies = query_mri_studies(host, port, remote_ae, local_ae, days_back=0, timeout=timeout)
+        mode_hint = "C-GET ✅" if cget_ok else "C-MOVE kerak"
+        return True, f"✅ MRI ulandi ({host}:{port}, {remote_ae}) · {mode_hint} · Bugun: {len(studies)} ta MRT", len(studies)
+    except Exception as exc:
+        return False, f"MRI ulanish xatosi: {exc}", 0
+
+
+class StudyCompletionTracker:
+    """3-layer study completion detector to avoid pulling in-progress MRI scans.
+
+    Rules:
+    1) Ignore studies with `num_series < min_series_count` (localizer-only / just started).
+    2) Reset stability timer whenever `num_series` OR `num_instances` changes.
+    3) Confirm study complete when EITHER:
+       - stable for `study_settle_seconds` (default 180s), OR
+       - a newer study (`study_time` strictly greater on same `study_date`, `num_series >= 2`)
+         has started AND this study has been stable for `fast_finish_seconds` (default 30s).
+    """
+
+    def __init__(
+        self,
+        state_path: Path | str | None = None,
+        *,
+        min_series_count: int = 4,
+        study_settle_seconds: float = 180.0,
+        fast_finish_seconds: float = 30.0,
+        retry_cooldown_seconds: float = 120.0,
+    ) -> None:
+        self.state_path = Path(state_path) if state_path else None
+        self.min_series_count = max(1, int(min_series_count))
+        self.study_settle_seconds = max(5.0, float(study_settle_seconds))
+        self.fast_finish_seconds = max(5.0, float(fast_finish_seconds))
+        self.retry_cooldown_seconds = max(10.0, float(retry_cooldown_seconds))
+        self._lock = threading.Lock()
+        self._persisted: dict[str, dict[str, Any]] = {}
+        self._live: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.state_path or not self.state_path.is_file():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._persisted = data
+        except Exception:
+            self._persisted = {}
+
+    def _save(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._persisted, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.state_path)
+        except Exception:
+            pass
+
+    def has_persisted_state(self) -> bool:
+        with self._lock:
+            return bool(self._persisted)
+
+    def seed_existing(self, studies: list[dict[str, Any]]) -> int:
+        added = 0
+        with self._lock:
+            now_iso = _utc_now_iso()
+            for st in studies:
+                uid = str(st.get("study_uid") or "").strip()
+                if not uid or uid in self._persisted:
+                    continue
+                self._persisted[uid] = {
+                    "status": "seen_before_start",
+                    "patient_id": str(st.get("patient_id") or ""),
+                    "study_date": str(st.get("study_date") or ""),
+                    "updated_at": now_iso,
+                }
+                added += 1
+            if added:
+                self._save()
+        return added
+
+    def evaluate(
+        self,
+        studies: list[dict[str, Any]],
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        now = time.time() if now_ts is None else float(now_ts)
+        ready: list[dict[str, Any]] = []
+        logs: list[str] = []
+
+        # Precompute newest active study_time per date for fast-finish detection
+        newest_by_date: dict[str, str] = {}
+        for st in studies:
+            d, t = _study_sort_key(st)
+            if _parse_int(st.get("num_series")) >= 2 and d:
+                if t > newest_by_date.get(d, ""):
+                    newest_by_date[d] = t
+
+        with self._lock:
+            for st in studies:
+                uid = str(st.get("study_uid") or "").strip()
+                if not uid:
+                    continue
+                prev = self._persisted.get(uid)
+                if prev:
+                    p_status = str(prev.get("status") or "")
+                    if p_status in ("done", "pulling", "seen_before_start"):
+                        continue
+                    if p_status == "failed":
+                        retry_at = float(prev.get("retry_after_ts") or 0.0)
+                        if now < retry_at:
+                            continue
+
+                ns = _parse_int(st.get("num_series"))
+                ni = _parse_int(st.get("num_instances"))
+                pid = str(st.get("patient_id") or uid[-8:])
+
+                if ns < self.min_series_count:
+                    self._live[uid] = {"ns": ns, "ni": ni, "last_changed": now}
+                    continue
+
+                live = self._live.get(uid)
+                if live is None or live["ns"] != ns or live["ni"] != ni:
+                    self._live[uid] = {"ns": ns, "ni": ni, "last_changed": now}
+                    logs.append(f"⏳ Skan davom etmoqda: {pid} ({ns} seriya, {ni} fayl)")
+                    continue
+
+                stable_s = now - float(live["last_changed"])
+                sd, st_time = _study_sort_key(st)
+                newer_patient_started = bool(sd and st_time < newest_by_date.get(sd, ""))
+
+                is_done = (stable_s >= self.study_settle_seconds) or (
+                    newer_patient_started and stable_s >= self.fast_finish_seconds
+                )
+                if is_done:
+                    reason = (
+                        f"keyingi bemor boshlandi ({int(stable_s)}s barqaror)"
+                        if newer_patient_started and stable_s < self.study_settle_seconds
+                        else f"{int(stable_s)}s davomida yangi seriya yo‘q"
+                    )
+                    self._persisted[uid] = {
+                        "status": "pulling",
+                        "patient_id": pid,
+                        "study_date": sd,
+                        "updated_at": _utc_now_iso(),
+                    }
+                    self._save()
+                    logs.append(f"✅ Yakunlandi: {pid} ({ns} seriya, {ni} fayl — {reason})")
+                    ready.append(st)
+
+        return ready, logs
+
+    def mark_pulling(self, study_uid: str, meta: dict[str, Any] | None = None) -> None:
+        uid = str(study_uid or "").strip()
+        if not uid:
+            return
+        with self._lock:
+            self._persisted[uid] = {
+                "status": "pulling",
+                "patient_id": str((meta or {}).get("patient_id") or ""),
+                "study_date": str((meta or {}).get("study_date") or ""),
+                "updated_at": _utc_now_iso(),
+            }
+            self._save()
+
+    def mark_done(self, study_uid: str, meta: dict[str, Any] | None = None) -> None:
+        uid = str(study_uid or "").strip()
+        if not uid:
+            return
+        with self._lock:
+            self._persisted[uid] = {
+                "status": "done",
+                "patient_id": str((meta or {}).get("patient_id") or ""),
+                "study_date": str((meta or {}).get("study_date") or ""),
+                "updated_at": _utc_now_iso(),
+            }
+            self._live.pop(uid, None)
+            self._save()
+
+    def mark_failed(self, study_uid: str, reason: str = "") -> None:
+        uid = str(study_uid or "").strip()
+        if not uid:
+            return
+        with self._lock:
+            self._persisted[uid] = {
+                "status": "failed",
+                "error": str(reason or "")[:200],
+                "retry_after_ts": time.time() + self.retry_cooldown_seconds,
+                "updated_at": _utc_now_iso(),
+            }
+            self._save()
+
+
+def retrieve_study_cget(
+    host: str,
+    port: int,
+    remote_ae: str,
+    local_ae: str,
+    study_uid: str,
+    dest_root: Path | str,
+    *,
+    reject_ct: bool = True,
+    timeout: int = 300,
+    on_log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Download an entire MR study directly from the MRI scanner via C-GET."""
+    log = on_log or (lambda _m: None)
+    dest_base = Path(dest_root)
+    dest_base.mkdir(parents=True, exist_ok=True)
+    saved_files = 0
+    saved_dir: Path | None = None
+    study_meta: dict[str, Any] = {"study_uid": study_uid}
+    saved_sops: set[str] = set()
+
+    def _handle_store(event: Any) -> int:
+        nonlocal saved_files, saved_dir
+        try:
+            ds = event.dataset
+            ds.file_meta = event.file_meta
+            mod = str(getattr(ds, "Modality", "") or "").upper()
+            if mod in SILENT_HELPER_MODALITIES:
+                return 0x0000
+            if reject_ct and mod and mod not in ("MR", "MRI"):
+                log(f"⛔ Rad etildi (faqat MRT): Modality={mod}")
+                return 0xA700
+            sop = str(getattr(ds, "SOPInstanceUID", "") or "")
+            if sop and sop in saved_sops:
+                return 0x0000
+            if sop:
+                saved_sops.add(sop)
+
+            pid = _safe_name(getattr(ds, "PatientID", "") or "ANON")
+            sdate = _safe_name(getattr(ds, "StudyDate", "") or time.strftime("%Y%m%d"))
+            if saved_dir is None:
+                uid_tail = _safe_name(str(study_uid)[-10:])
+                saved_dir = dest_base / f"{sdate}_{pid}_{uid_tail}"
+                saved_dir.mkdir(parents=True, exist_ok=True)
+                study_meta.update(
+                    {
+                        "patient_id": str(getattr(ds, "PatientID", "") or pid),
+                        "patient_name": str(getattr(ds, "PatientName", "") or "UNKNOWN"),
+                        "study_date": str(getattr(ds, "StudyDate", "") or sdate),
+                        "modality": mod or "MR",
+                    }
+                )
+            out_name = f"mr_{saved_files + 1:04d}.dcm"
+            ds.save_as(str(saved_dir / out_name), enforce_file_format=True)
+            saved_files += 1
+            if saved_files == 1 or saved_files % 10 == 0:
+                log(f"📥 MRI dan olinmoqda: {pid} — {saved_files} ta fayl")
+            return 0x0000
+        except Exception as exc:
+            log(f"⚠️ C-GET fayl saqlash xatosi: {exc}")
+            return 0xC001
+
+    ae = AE(ae_title=(str(local_ae or "RAD_BRIDGE").strip() or "RAD_BRIDGE")[:16])
+    ae.acse_timeout = 15
+    ae.dimse_timeout = timeout
+    ae.network_timeout = 30
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelGet)
+
+    roles = []
+    for sop in MR_GET_SOP_CLASSES:
+        ae.add_requested_context(sop, ALL_TRANSFER_SYNTAXES)
+        roles.append(build_role(sop, scp_role=True))
+
+    handlers = [(evt.EVT_C_STORE, _handle_store)]
+    assoc = ae.associate(
+        str(host).strip(),
+        int(port),
+        ae_title=str(remote_ae).strip()[:16],
+        ext_neg=roles,
+        evt_handlers=handlers,
+    )
+    if not assoc.is_established:
+        raise ConnectionError(f"C-GET aloqa o‘rnatilmadi: {host}:{port} (AE={remote_ae})")
+
+    try:
+        ds_q = Dataset()
+        ds_q.QueryRetrieveLevel = "STUDY"
+        ds_q.StudyInstanceUID = study_uid
+        for status, _ident in assoc.send_c_get(ds_q, StudyRootQueryRetrieveInformationModelGet):
+            if status and status.Status not in (0x0000, 0xFF00, 0xFF01):
+                if status.Status in (0xB000,):
+                    continue
+                log(f"ℹ️ C-GET holat kodi: 0x{status.Status:04X}")
+    finally:
+        if assoc.is_established:
+            assoc.release()
+
+    if saved_dir is None or saved_files == 0:
+        return {"ok": False, "error": "C-GET da MRT fayllar kelmadi.", "file_count": 0}
+    return {
+        "ok": True,
+        "study_dir": saved_dir,
+        "file_count": saved_files,
+        "meta": study_meta,
+    }
+
+
+def retrieve_study_cmove(
+    host: str,
+    port: int,
+    remote_ae: str,
+    local_ae: str,
+    move_dest_ae: str,
+    study_uid: str,
+    *,
+    timeout: int = 300,
+    on_log: Callable[[str], None] | None = None,
+) -> tuple[bool, str]:
+    """Ask the MRI scanner to push a study via C-MOVE to our local C-STORE SCP."""
+    log = on_log or (lambda _m: None)
+    ae = AE(ae_title=(str(local_ae or "RAD_BRIDGE").strip() or "RAD_BRIDGE")[:16])
+    ae.acse_timeout = 15
+    ae.dimse_timeout = timeout
+    ae.network_timeout = 30
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelMove)
+
+    assoc = ae.associate(str(host).strip(), int(port), ae_title=str(remote_ae).strip()[:16])
+    if not assoc.is_established:
+        return False, f"C-MOVE aloqa o‘rnatilmadi: {host}:{port}"
+    try:
+        ds_q = Dataset()
+        ds_q.QueryRetrieveLevel = "STUDY"
+        ds_q.StudyInstanceUID = study_uid
+        final_status = None
+        for status, _ident in assoc.send_c_move(
+            ds_q,
+            str(move_dest_ae).strip()[:16],
+            StudyRootQueryRetrieveInformationModelMove,
+        ):
+            if status:
+                final_status = status.Status
+        if final_status in (0x0000, 0xB000):
+            log(f"📤 C-MOVE boshlandi/tugadi: {study_uid[-10:]}")
+            return True, "C-MOVE yuborildi."
+        return False, f"C-MOVE holat kodi: {hex(final_status) if final_status is not None else 'None'}"
+    finally:
+        if assoc.is_established:
+            assoc.release()
+
+
+class MriAutoPuller:
+    """Background daemon polling the MRI scanner and auto-pulling completed MR studies."""
+
+    def __init__(
+        self,
+        get_cfg: Callable[[], dict[str, Any]],
+        on_study_ready: Callable[[Path, dict[str, Any]], None],
+        on_log: Callable[[str], None] | None = None,
+        state_path: Path | str | None = None,
+    ) -> None:
+        self._get_cfg = get_cfg
+        self._on_study_ready = on_study_ready
+        self._log = on_log or (lambda _m: None)
+        self.tracker = StudyCompletionTracker(state_path=state_path)
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._seeded = False
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="MriAutoPuller", daemon=True)
+        self._thread.start()
+        self._log("🔄 MRI avto-olish monitori yoqildi (tekshiruv yakunlangach avtomatik yuklaydi).")
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _run_loop(self) -> None:
+        last_err_ts = 0.0
+        while not self._stop_evt.is_set():
+            cfg = self._get_cfg()
+            poll_s = max(10.0, float(cfg.get("poll_interval_seconds") or 30.0))
+            if not cfg.get("auto_pull_enabled", True):
+                self._stop_evt.wait(poll_s)
+                continue
+            host = str(cfg.get("mri_host") or "").strip()
+            port = int(cfg.get("mri_port") or 104)
+            remote_ae = str(cfg.get("mri_ae_title") or "").strip()
+            local_ae = str(cfg.get("ae_title") or "RAD_BRIDGE").strip()
+            if not host or not remote_ae:
+                self._stop_evt.wait(poll_s)
+                continue
+
+            self.tracker.min_series_count = max(1, int(cfg.get("min_series_count") or 4))
+            self.tracker.study_settle_seconds = max(5.0, float(cfg.get("study_settle_seconds") or 180.0))
+
+            try:
+                studies = query_mri_studies(host, port, remote_ae, local_ae, days_back=0, timeout=12)
+                if not self._seeded:
+                    self._seeded = True
+                    if not cfg.get("pull_existing_on_start", False) and not self.tracker.has_persisted_state():
+                        n_seed = self.tracker.seed_existing(studies)
+                        if n_seed:
+                            self._log(f"ℹ️ Ishga tushishdan oldingi {n_seed} ta MRT o‘tkazib yuborildi — yangi yakunlanganlar olinadi.")
+                        self._stop_evt.wait(poll_s)
+                        continue
+
+                ready, logs = self.tracker.evaluate(studies)
+                for m in logs:
+                    self._log(m)
+
+                for st in ready:
+                    if self._stop_evt.is_set():
+                        break
+                    uid = st["study_uid"]
+                    pid = st.get("patient_id") or uid[-8:]
+                    mode = str(cfg.get("retrieve_mode") or "C-GET").strip().upper()
+                    if mode == "C-MOVE":
+                        ok_mv, msg_mv = retrieve_study_cmove(
+                            host, port, remote_ae, local_ae, local_ae, uid, on_log=self._log
+                        )
+                        if ok_mv:
+                            self.tracker.mark_done(uid, st)
+                        else:
+                            self.tracker.mark_failed(uid, msg_mv)
+                            self._log(f"❌ C-MOVE xato ({pid}): {msg_mv}")
+                    else:
+                        res = retrieve_study_cget(
+                            host,
+                            port,
+                            remote_ae,
+                            local_ae,
+                            uid,
+                            Path(cfg.get("incoming_dir") or "./incoming"),
+                            reject_ct=bool(cfg.get("reject_ct", True)),
+                            on_log=self._log,
+                        )
+                        if res.get("ok"):
+                            self.tracker.mark_done(uid, res.get("meta") or st)
+                            info = {
+                                "study_uid": uid,
+                                "study_dir": res["study_dir"],
+                                "file_count": res["file_count"],
+                                "meta": res.get("meta") or st,
+                            }
+                            threading.Thread(
+                                target=self._on_study_ready,
+                                args=(res["study_dir"], info),
+                                daemon=True,
+                            ).start()
+                        else:
+                            err_txt = str(res.get("error") or "Fayl kelmadi")
+                            self.tracker.mark_failed(uid, err_txt)
+                            self._log(f"⚠️ C-GET bo‘sh ({pid}): {err_txt}")
+            except Exception as exc:
+                now = time.time()
+                if now - last_err_ts > 60.0:
+                    last_err_ts = now
+                    self._log(f"⚠️ MRI monitor xatosi: {exc}")
+
+            self._stop_evt.wait(poll_s)

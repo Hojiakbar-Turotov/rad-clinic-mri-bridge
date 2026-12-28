@@ -63,17 +63,87 @@ def _add_formatted_paragraph(doc: Document, raw_line: str, *, space_after: float
             run.bold = True
 
 
-def _add_report_section(doc: Document, title: str, body: str) -> None:
+_TECHNIQUE_HEADS = {
+    "TECHNIQUE", "TEKSHIRUV USULI", "TEXNIKA", "SKANERLASH TEXNIKASI",
+    "МЕТОДИКА", "ТЕХНИКА СКАНИРОВАНИЯ", "ТЕХНИКА",
+}
+_TECHNIQUE_LABELS = {
+    "uz": "Skanerlash texnikasi: ",
+    "ru": "Техника сканирования: ",
+    "en": "Technique: ",
+}
+
+_BRIDGE_ORGAN_TITLES = {
+    "uz": {
+        "pelvis": "KICHIK CHANOQ A’ZOLARINING MRT TEKSHIRUVI BAYONNOMASI",
+        "brain": "BOSH MIYA MRT TEKSHIRUVI BAYONNOMASI",
+        "abdomen": "QORIN BO‘SHLIG‘I A’ZOLARINING MRT TEKSHIRUVI BAYONNOMASI",
+        "spine": "UMURTQA POG‘ONASINING MRT TEKSHIRUVI BAYONNOMASI",
+        "joints": "BO‘G‘IM MRT TEKSHIRUVI BAYONNOMASI",
+    },
+    "ru": {
+        "pelvis": "ПРОТОКОЛ МРТ-ИССЛЕДОВАНИЯ ОРГАНОВ МАЛОГО ТАЗА",
+        "brain": "ПРОТОКОЛ МРТ-ИССЛЕДОВАНИЯ ГОЛОВНОГО МОЗГА",
+        "abdomen": "ПРОТОКОЛ МРТ-ИССЛЕДОВАНИЯ ОРГАНОВ БРЮШНОЙ ПОЛОСТИ",
+        "spine": "ПРОТОКОЛ МРТ-ИССЛЕДОВАНИЯ ПОЗВОНОЧНИКА",
+        "joints": "ПРОТОКОЛ МРТ-ИССЛЕДОВАНИЯ СУСТАВА",
+    },
+    "en": {
+        "pelvis": "PELVIC MRI RADIOLOGY REPORT",
+        "brain": "BRAIN MRI RADIOLOGY REPORT",
+        "abdomen": "ABDOMINAL MRI RADIOLOGY REPORT",
+        "spine": "SPINE MRI RADIOLOGY REPORT",
+        "joints": "JOINT MRI RADIOLOGY REPORT",
+    },
+}
+
+
+def _organ_title(organ: str, lang: str, fallback: str) -> str:
+    raw = str(organ or "").strip().lower()
+    key = ""
+    if any(t in raw for t in ("pelvis", "chanoq", "таз")):
+        key = "pelvis"
+    elif any(t in raw for t in ("brain", "head", "miya", "мозг")):
+        key = "brain"
+    elif any(t in raw for t in ("abdomen", "liver", "qorin", "jigar", "брюш")):
+        key = "abdomen"
+    elif any(t in raw for t in ("spine", "lumbar", "cervical", "thoracic", "umurtqa", "позвон")):
+        key = "spine"
+    elif any(t in raw for t in ("joint", "knee", "shoulder", "bo‘g‘im", "сустав")):
+        key = "joints"
+    return _BRIDGE_ORGAN_TITLES.get(lang, {}).get(key, fallback)
+
+
+def _add_report_section(doc: Document, title: str, body: str, lang: str = "uz") -> None:
     hdr = doc.add_paragraph()
-    hdr.paragraph_format.space_before = Pt(10)
-    hdr.paragraph_format.space_after = Pt(4)
+    hdr.paragraph_format.space_before = Pt(8)
+    hdr.paragraph_format.space_after = Pt(3)
     r = hdr.add_run(title)
     r.bold = True
-    r.font.size = Pt(12)
+    r.font.size = Pt(11)
     r.font.color.rgb = RGBColor(0x03, 0x69, 0xA1)
 
-    for line in str(body or "").splitlines():
-        _add_formatted_paragraph(doc, line)
+    lines = [ln.strip() for ln in str(body or "").splitlines() if ln.strip() and ln.strip() not in ("---", "***", "___")]
+    i = 0
+    while i < len(lines):
+        cur = lines[i]
+        stripped_cur = re.sub(r"^#{1,4}\s*", "", cur).strip()
+        plain_cur = _clean_md_text(stripped_cur).rstrip(":").upper()
+        if plain_cur in _TECHNIQUE_HEADS and (i + 1) < len(lines):
+            nxt = _clean_md_text(re.sub(r"^#{1,4}\s*", "", lines[i + 1]).strip())
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(2)
+            p.paragraph_format.space_after = Pt(5)
+            rb = p.add_run(_TECHNIQUE_LABELS.get(lang, "Technique: "))
+            rb.bold = True
+            rb.font.size = Pt(10)
+            rb.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+            rr = p.add_run(nxt)
+            rr.font.size = Pt(10)
+            i += 2
+            continue
+        _add_formatted_paragraph(doc, cur)
+        i += 1
 
 
 _BRIDGE_PAGE_LABELS = {
@@ -144,9 +214,9 @@ def _append_bridge_page(
     title_p = doc.add_paragraph()
     title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title_p.paragraph_format.space_after = Pt(2)
-    tr = title_p.add_run(lb["title"])
+    tr = title_p.add_run(_organ_title(organ, lang, lb["title"]))
     tr.bold = True
-    tr.font.size = Pt(14)
+    tr.font.size = Pt(13)
     tr.font.color.rgb = RGBColor(0x0B, 0x4F, 0x71)
 
     sub_p = doc.add_paragraph()
@@ -177,7 +247,7 @@ def _append_bridge_page(
             if is_bold:
                 cr.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
 
-    _add_report_section(doc, lb["section"], body)
+    _add_report_section(doc, lb["section"], body, lang=lang)
 
     # Footer disclaimer
     disc = doc.add_paragraph()

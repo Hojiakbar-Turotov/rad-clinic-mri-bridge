@@ -87,9 +87,10 @@ def main() -> int:
         br_pos = doc_xml.find('w:type="page"')
         assert br_pos > 0, "Expected page break between Uzbek (page 1) and Russian (page 2)"
         assert "O‘ZBEKCHA XULOSA" in doc_xml[:br_pos] and "O‘tkir patologiya aniqlanmadi." in doc_xml[:br_pos]
+        assert "KICHIK CHANOQ A’ZOLARINING MRT TEKSHIRUVI BAYONNOMASI" in doc_xml[:br_pos]
         assert "РУССКОЕ ЗАКЛЮЧЕНИЕ" not in doc_xml[:br_pos]
         assert "РУССКОЕ ЗАКЛЮЧЕНИЕ" in doc_xml[br_pos:] and "Острой патологии не выявлено." in doc_xml[br_pos:]
-        assert "RAD ASSISTANT — ЗАКЛЮЧЕНИЕ МРТ (ИИ)" in doc_xml[br_pos:]
+        assert "ПРОТОКОЛ МРТ-ИССЛЕДОВАНИЯ ОРГАНОВ МАЛОГО ТАЗА" in doc_xml[br_pos:]
 
         # 4) Idle-completion tracker separates 2 patients AND deduplicates late slices
         completed = []

@@ -76,8 +76,59 @@ def _add_report_section(doc: Document, title: str, body: str) -> None:
         _add_formatted_paragraph(doc, line)
 
 
-def build_bridge_report_docx(
-    out_path: Path | str,
+_BRIDGE_PAGE_LABELS = {
+    "uz": {
+        "title": "RAD ASSISTANT — MRT AI XULOSASI",
+        "subtitle": "rad-assistant.uz · Avtomatlashtirilgan MRT tahlil tizimi",
+        "patient": "Bemor:",
+        "id": "ID:",
+        "date": "Tekshiruv sanasi:",
+        "organ": "Organ:",
+        "idx": "Anonim indeks:",
+        "files": "DICOM fayllar:",
+        "section": "O‘ZBEKCHA XULOSA",
+        "disclaimer": (
+            "Eslatma: Ushbu hujjat AI yordamchi dastlabki xulosasi hisoblanadi. "
+            "Yakuniy tashxisni radiolog shifokor to‘liq tasvirlar asosida tasdiqlaydi."
+        ),
+    },
+    "ru": {
+        "title": "RAD ASSISTANT — ЗАКЛЮЧЕНИЕ МРТ (ИИ)",
+        "subtitle": "rad-assistant.uz · Автоматизированная система анализа МРТ",
+        "patient": "Пациент:",
+        "id": "ID:",
+        "date": "Дата исследования:",
+        "organ": "Орган:",
+        "idx": "Анонимный индекс:",
+        "files": "Файлы DICOM:",
+        "section": "РУССКОЕ ЗАКЛЮЧЕНИЕ",
+        "disclaimer": (
+            "Примечание: Данный документ является предварительным заключением ИИ. "
+            "Окончательный диагноз подтверждает врач-рентгенолог по полному объёму изображений."
+        ),
+    },
+    "en": {
+        "title": "RAD ASSISTANT — MRI AI REPORT",
+        "subtitle": "rad-assistant.uz · Automated MRI Analysis System",
+        "patient": "Patient:",
+        "id": "ID:",
+        "date": "Study date:",
+        "organ": "Organ:",
+        "idx": "Anonymized index:",
+        "files": "DICOM files:",
+        "section": "ENGLISH REPORT",
+        "disclaimer": (
+            "Notice: This document is a preliminary AI draft report. "
+            "Final diagnosis must be confirmed by a licensed radiologist on the full study."
+        ),
+    },
+}
+
+
+def _append_bridge_page(
+    doc: Document,
+    lang: str,
+    body: str,
     *,
     patient_name: str,
     patient_id: str,
@@ -86,26 +137,14 @@ def build_bridge_report_docx(
     dicom_index_code: str,
     file_count: int,
     size_mb: float,
-    report_uz: str = "",
-    report_ru: str = "",
-    report_en: str = "",
-) -> Path:
-    """Generate a clean clinical Word (.docx) report for Telegram & local clinic archive."""
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    doc = Document()
-    for section in doc.sections:
-        section.top_margin = Inches(0.6)
-        section.bottom_margin = Inches(0.6)
-        section.left_margin = Inches(0.65)
-        section.right_margin = Inches(0.65)
+) -> None:
+    lb = _BRIDGE_PAGE_LABELS.get(lang, _BRIDGE_PAGE_LABELS["uz"])
 
     # Header
     title_p = doc.add_paragraph()
     title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title_p.paragraph_format.space_after = Pt(2)
-    tr = title_p.add_run("RAD ASSISTANT — MRT AI XULOSASI")
+    tr = title_p.add_run(lb["title"])
     tr.bold = True
     tr.font.size = Pt(14)
     tr.font.color.rgb = RGBColor(0x0B, 0x4F, 0x71)
@@ -113,15 +152,15 @@ def build_bridge_report_docx(
     sub_p = doc.add_paragraph()
     sub_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     sub_p.paragraph_format.space_after = Pt(8)
-    sr = sub_p.add_run("rad-assistant.uz · Avtomatlashtirilgan MRT tahlil tizimi")
+    sr = sub_p.add_run(lb["subtitle"])
     sr.font.size = Pt(9)
     sr.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
 
     # Metadata table
     rows_meta = [
-        ("Bemor:", str(patient_name or "UNKNOWN"), "ID:", str(patient_id or "NOID")),
-        ("Tekshiruv sanasi:", str(study_date or "—"), "Organ:", str(organ or "auto")),
-        ("Anonim indeks:", str(dicom_index_code or "—"), "DICOM fayllar:", f"{int(file_count or 0)} ta ({float(size_mb or 0):.1f} MB)"),
+        (lb["patient"], str(patient_name or "UNKNOWN"), lb["id"], str(patient_id or "NOID")),
+        (lb["date"], str(study_date or "—"), lb["organ"], str(organ or "auto")),
+        (lb["idx"], str(dicom_index_code or "—"), lb["files"], f"{int(file_count or 0)} ({float(size_mb or 0):.1f} MB)" if lang != "uz" else f"{int(file_count or 0)} ta ({float(size_mb or 0):.1f} MB)"),
     ]
     tbl = doc.add_table(rows=len(rows_meta), cols=4)
     tbl.style = "Table Grid"
@@ -138,28 +177,71 @@ def build_bridge_report_docx(
             if is_bold:
                 cr.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
 
-    uz = str(report_uz or "").strip()
-    ru = str(report_ru or "").strip()
-    en = str(report_en or "").strip()
-
-    if uz:
-        _add_report_section(doc, "O‘ZBEKCHA XULOSA", uz)
-    if ru:
-        _add_report_section(doc, "РУССКОЕ ЗАКЛЮЧЕНИЕ", ru)
-    if not uz and not ru and en:
-        _add_report_section(doc, "ENGLISH REPORT", en)
+    _add_report_section(doc, lb["section"], body)
 
     # Footer disclaimer
     disc = doc.add_paragraph()
     disc.paragraph_format.space_before = Pt(12)
     disc.paragraph_format.space_after = Pt(0)
-    dr = disc.add_run(
-        "Eslatma: Ushbu hujjat AI yordamchi dastlabki xulosasi hisoblanadi. "
-        "Yakuniy tashxisni radiolog shifokor to‘liq tasvirlar asosida tasdiqlaydi."
-    )
+    dr = disc.add_run(lb["disclaimer"])
     dr.italic = True
     dr.font.size = Pt(9)
     dr.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+
+
+def build_bridge_report_docx(
+    out_path: Path | str,
+    *,
+    patient_name: str,
+    patient_id: str,
+    study_date: str,
+    organ: str,
+    dicom_index_code: str,
+    file_count: int,
+    size_mb: float,
+    report_uz: str = "",
+    report_ru: str = "",
+    report_en: str = "",
+) -> Path:
+    """Generate a clean 2-page bilingual Word (.docx) report (Page 1: UZ, Page 2: RU)."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = Document()
+    for section in doc.sections:
+        section.top_margin = Inches(0.6)
+        section.bottom_margin = Inches(0.6)
+        section.left_margin = Inches(0.65)
+        section.right_margin = Inches(0.65)
+
+    uz = str(report_uz or "").strip()
+    ru = str(report_ru or "").strip()
+    en = str(report_en or "").strip()
+
+    meta_kw = dict(
+        patient_name=patient_name,
+        patient_id=patient_id,
+        study_date=study_date,
+        organ=organ,
+        dicom_index_code=dicom_index_code,
+        file_count=file_count,
+        size_mb=size_mb,
+    )
+
+    pages: list[tuple[str, str]] = []
+    if uz:
+        pages.append(("uz", uz))
+    if ru:
+        pages.append(("ru", ru))
+    if not pages and en:
+        pages.append(("en", en))
+    if not pages:
+        pages.append(("uz", "—"))
+
+    for idx, (lang, body) in enumerate(pages):
+        if idx > 0:
+            doc.add_page_break()
+        _append_bridge_page(doc, lang, body, **meta_kw)
 
     doc.save(str(out))
     return out

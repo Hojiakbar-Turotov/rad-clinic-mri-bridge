@@ -81,6 +81,14 @@ def main() -> int:
         assert "O‘tkir patologiya aniqlanmadi." in full_txt
         assert "Острой патологии не выявлено." in full_txt
         assert "**" not in full_txt, full_txt
+        with zipfile.ZipFile(docx_out, "r") as zf_doc:
+            doc_xml = zf_doc.read("word/document.xml").decode("utf-8")
+        br_pos = doc_xml.find('w:type="page"')
+        assert br_pos > 0, "Expected page break between Uzbek (page 1) and Russian (page 2)"
+        assert "O‘ZBEKCHA XULOSA" in doc_xml[:br_pos] and "O‘tkir patologiya aniqlanmadi." in doc_xml[:br_pos]
+        assert "РУССКОЕ ЗАКЛЮЧЕНИЕ" not in doc_xml[:br_pos]
+        assert "РУССКОЕ ЗАКЛЮЧЕНИЕ" in doc_xml[br_pos:] and "Острой патологии не выявлено." in doc_xml[br_pos:]
+        assert "RAD ASSISTANT — ЗАКЛЮЧЕНИЕ МРТ (ИИ)" in doc_xml[br_pos:]
 
         # 4) Idle-completion tracker separates 2 patients AND deduplicates late slices
         completed = []
@@ -239,7 +247,7 @@ def main() -> int:
         r_ff, _ = tracker_p.evaluate([st2, st3], now_ts=3035.0)
         assert len(r_ff) == 1 and r_ff[0]["study_uid"] == "UID_NEW2"
 
-    print("ALL RADCLINIC MRI BRIDGE V2.3 TESTS PASSED (CLAMP <=45MB, DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL)!")
+    print("ALL RADCLINIC MRI BRIDGE V2.3.1 TESTS PASSED (CLAMP <=45MB, 2-PAGE UZ/RU DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL)!")
     return 0
 
 

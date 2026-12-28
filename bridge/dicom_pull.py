@@ -151,6 +151,7 @@ def test_mri_connection(
     ae.network_timeout = timeout
     ae.add_requested_context(Verification)
     ae.add_requested_context(StudyRootQueryRetrieveInformationModelFind)
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelMove)
     ae.add_requested_context(StudyRootQueryRetrieveInformationModelGet)
 
     try:
@@ -160,6 +161,10 @@ def test_mri_connection(
         try:
             st = assoc.send_c_echo()
             echo_ok = bool(st and st.Status == 0x0000)
+            cmove_ok = any(
+                str(cx.abstract_syntax) == str(StudyRootQueryRetrieveInformationModelMove)
+                for cx in assoc.accepted_contexts
+            )
             cget_ok = any(
                 str(cx.abstract_syntax) == str(StudyRootQueryRetrieveInformationModelGet)
                 for cx in assoc.accepted_contexts
@@ -170,7 +175,12 @@ def test_mri_connection(
         if not echo_ok:
             return False, "C-ECHO muvaffaqiyatsiz.", 0
         studies = query_mri_studies(host, port, remote_ae, local_ae, days_back=0, timeout=timeout)
-        mode_hint = "C-GET ✅" if cget_ok else "C-MOVE kerak"
+        modes = []
+        if cmove_ok:
+            modes.append("C-MOVE ✅")
+        if cget_ok:
+            modes.append("C-GET ✅")
+        mode_hint = " · ".join(modes) if modes else "Retrieve yo‘q"
         return True, f"✅ MRI ulandi ({host}:{port}, {remote_ae}) · {mode_hint} · Bugun: {len(studies)} ta MRT", len(studies)
     except Exception as exc:
         return False, f"MRI ulanish xatosi: {exc}", 0
@@ -498,6 +508,9 @@ def retrieve_study_cmove(
         ds_q.QueryRetrieveLevel = "STUDY"
         ds_q.StudyInstanceUID = study_uid
         final_status = None
+        completed = 0
+        failed = 0
+        log(f"📤 C-MOVE so‘rovi yuborildi ({remote_ae} → {move_dest_ae})...")
         for status, _ident in assoc.send_c_move(
             ds_q,
             str(move_dest_ae).strip()[:16],
@@ -505,9 +518,20 @@ def retrieve_study_cmove(
         ):
             if status:
                 final_status = status.Status
+                c_val = getattr(status, "NumberOfCompletedSuboperations", None)
+                f_val = getattr(status, "NumberOfFailedSuboperations", None)
+                if c_val is not None:
+                    completed = int(c_val)
+                if f_val is not None:
+                    failed = int(f_val)
         if final_status in (0x0000, 0xB000):
-            log(f"📤 C-MOVE boshlandi/tugadi: {study_uid[-10:]}")
-            return True, "C-MOVE yuborildi."
+            if failed:
+                log(f"⚠️ C-MOVE yakunlandi ({completed} ta yuborildi, {failed} ta xato).")
+            else:
+                log(f"✅ C-MOVE yakunlandi ({completed} ta fayl yuborildi)")
+            return True, f"C-MOVE yakunlandi ({completed} ta fayl yuborildi)."
+        if final_status == 0xA801:
+            return False, "C-MOVE rad etildi (0xA801): MRI konsolida AE Title ro‘yxatdan o‘tmagan."
         return False, f"C-MOVE holat kodi: {hex(final_status) if final_status is not None else 'None'}"
     finally:
         if assoc.is_established:
@@ -590,6 +614,7 @@ class MriAutoPuller:
                     pid = st.get("patient_id") or uid[-8:]
                     mode = str(cfg.get("retrieve_mode") or "C-GET").strip().upper()
                     if mode == "C-MOVE":
+                        self._log(f"📤 Avto C-MOVE boshlandi ({pid})...")
                         ok_mv, msg_mv = retrieve_study_cmove(
                             host, port, remote_ae, local_ae, local_ae, uid, on_log=self._log
                         )
@@ -625,7 +650,7 @@ class MriAutoPuller:
                         else:
                             err_txt = str(res.get("error") or "Fayl kelmadi")
                             self.tracker.mark_failed(uid, err_txt)
-                            self._log(f"⚠️ C-GET bo‘sh ({pid}): {err_txt}")
+                            self._log(f"⚠️ C-GET bo‘sh ({pid}): {err_txt} (Siemens MRI uchun Usul = C-MOVE tanlang)")
             except Exception as exc:
                 now = time.time()
                 if now - last_err_ts > 60.0:

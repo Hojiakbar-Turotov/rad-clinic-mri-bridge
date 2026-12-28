@@ -75,7 +75,7 @@ def load_cfg() -> dict[str, Any]:
     data.setdefault("mri_host", "")
     data.setdefault("mri_port", 104)
     data.setdefault("mri_ae_title", "")
-    data.setdefault("retrieve_mode", "C-GET")
+    data.setdefault("retrieve_mode", "C-MOVE")
     data.setdefault("poll_interval_seconds", 30)
     data.setdefault("study_settle_seconds", 180)
     data.setdefault("min_series_count", 4)
@@ -136,7 +136,7 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.3)")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.3.2)")
         self.geometry("820x780")
         self.cfg = load_cfg()
         self.receiver: DicomScpReceiver | None = None
@@ -158,8 +158,14 @@ class BridgeApp(tk.Tk):
         if has_settings_password(self.cfg):
             self._set_locked(True)
             self._log("🔒 Sozlamalar parol bilan himoyalangan (****). Tahrirlash uchun parol kiriting.")
+            self.after(400, self._auto_start_on_launch)
         else:
             self.after(150, self._first_run_password_setup)
+
+    def _auto_start_on_launch(self) -> None:
+        if self.receiver is None:
+            self._log("🚀 Server va MRI avto-monitoring avtomatik ishga tushirilmoqda...")
+            self._toggle_server()
 
     def _build_ui(self) -> None:
         pad = {"padx": 6, "pady": 4}
@@ -604,12 +610,16 @@ class BridgeApp(tk.Tk):
                 return
             uid = st["study_uid"]
             pid = st.get("patient_id") or uid[-8:]
-            mode = str(cfg.get("retrieve_mode") or "C-GET").strip().upper()
+            mode = str(cfg.get("retrieve_mode") or "C-MOVE").strip().upper()
             win.destroy()
+
+            if mode == "C-MOVE" and self.receiver is None:
+                self._toggle_server()
 
             def _do_pull() -> None:
                 try:
                     if mode == "C-MOVE":
+                        self._log(f"📥 Qo‘lda C-MOVE so‘ralmoqda ({pid})...")
                         ok, msg = retrieve_study_cmove(
                             cfg["mri_host"],
                             int(cfg["mri_port"]),

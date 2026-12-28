@@ -10,7 +10,7 @@
   "mri_host": "",
   "mri_port": 104,
   "mri_ae_title": "",
-  "retrieve_mode": "C-GET",
+  "retrieve_mode": "C-MOVE",
   "poll_interval_seconds": 30,
   "study_settle_seconds": 180,
   "min_series_count": 4,

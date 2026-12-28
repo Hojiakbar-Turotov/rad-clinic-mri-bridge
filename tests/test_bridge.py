@@ -107,6 +107,9 @@ def main() -> int:
         assert sorted(completed) == [("pat1", 2), ("pat2", 1)], completed
         # Late trailing slice for UID_1 is ignored within dedup window
         assert tracker.register_file("UID_1", base / "pat1", {"patient_id": "P1"}) is False
+        # Explicit manual re-pull clears dedup and allows processing again
+        tracker.clear_dedup("UID_1")
+        assert tracker.register_file("UID_1", base / "pat1", {"patient_id": "P1"}) is True
 
         # 5) DicomScpReceiver rejects CT (0xA700) and silently accepts SR (0x0000)
         scp = DicomScpReceiver(incoming_dir=base / "inc", on_study_complete=lambda d, i: None, on_log=lambda _: None)

@@ -137,7 +137,7 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4.2)")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4.3)")
         self.geometry("820x835")
         self._win_icon_photo: Any = None
         try:
@@ -706,6 +706,23 @@ class BridgeApp(tk.Tk):
 
             if mode == "C-MOVE" and self.receiver is None:
                 self._toggle_server()
+            if mode == "C-MOVE" and self.receiver is not None:
+                self.receiver.allow_study_repull(uid)
+
+            def _check_cmove_idle() -> None:
+                if (
+                    self.receiver is not None
+                    and self.receiver.tracker.active_count() == 0
+                    and self._prog_active
+                    and self._prog_last_pct <= 30
+                ):
+                    self._prog_active = False
+                    self._prog_last_pct = 0
+                    self._prog_done_reset_ts = 0.0
+                    self.progress_bar["value"] = 0
+                    self.lbl_prog_pct.configure(text="0%", foreground="#0284c7")
+                    self.lbl_prog_stage.configure(text="🟢 Kutish rejimida — MRI monitoring faol")
+                    self.lbl_prog_heartbeat.configure(text="● Monitoring faol", foreground="#16a34a")
 
             def _do_pull() -> None:
                 try:
@@ -725,6 +742,8 @@ class BridgeApp(tk.Tk):
                         self._log(msg if ok else f"❌ {msg}")
                         if not ok:
                             self._set_progress(0, f"❌ {msg[:80]}")
+                        else:
+                            self.after(3500, _check_cmove_idle)
                     else:
                         self._log(f"📥 Qo‘lda yuklanmoqda ({pid})...")
                         self._set_progress(5, f"📥 C-GET yuklanmoqda ({pid})...")

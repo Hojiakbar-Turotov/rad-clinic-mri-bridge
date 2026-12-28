@@ -46,7 +46,7 @@ class StudyIdleTracker:
         self,
         idle_timeout_seconds: float,
         on_study_complete: Callable[[Path, dict[str, Any]], None],
-        dedup_window_seconds: float = 900.0,
+        dedup_window_seconds: float = 90.0,
         on_progress: Callable[[int, str], None] | None = None,
     ) -> None:
         self.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
@@ -59,6 +59,11 @@ class StudyIdleTracker:
         self._active: dict[str, dict[str, Any]] = {}
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def clear_dedup(self, study_uid: str) -> None:
+        """Clear dedup entry so an explicit manual re-pull is processed immediately."""
+        with self._dispatched_lock:
+            self._recent_dispatched.pop(study_uid, None)
 
     def register_file(self, study_uid: str, study_dir: Path, meta: dict[str, Any]) -> bool:
         now = time.monotonic()
@@ -174,7 +179,15 @@ class DicomScpReceiver:
         self._ae: AE | None = None
         self._server: Any = None
         self._recv_counts: dict[str, int] = {}
+        self._dedup_logged: set[str] = set()
         self._recv_lock = threading.Lock()
+
+    def allow_study_repull(self, study_uid: str) -> None:
+        """Allow an explicit manual re-pull of a recently dispatched study."""
+        self.tracker.clear_dedup(study_uid)
+        with self._recv_lock:
+            self._recv_counts.pop(study_uid, None)
+            self._dedup_logged.discard(study_uid)
 
     def _log(self, msg: str) -> None:
         self.on_log(msg)
@@ -236,6 +249,13 @@ class DicomScpReceiver:
                 self.on_progress(min(30, 10 + cnt), f"📥 Qabul qilinmoqda ({patient_id}): {cnt} ta fayl")
             if cnt == 1 or cnt % 5 == 0:
                 self._log(f"📥 Qabul qilinmoqda: {patient_id} ({modality}) — {cnt} ta fayl")
+        else:
+            with self._recv_lock:
+                first_skip = study_uid not in self._dedup_logged
+                if first_skip:
+                    self._dedup_logged.add(study_uid)
+            if first_skip:
+                self._log(f"ℹ️ Dublikat o‘tkazib yuborildi ({patient_id} — yaqinda yuborilgan).")
         return 0x0000
 
     def _build_ae(self) -> AE:

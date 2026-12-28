@@ -66,7 +66,7 @@ def load_cfg() -> dict[str, Any]:
     data.setdefault("reject_ct", True)
     data.setdefault("organ", "auto")
     data.setdefault("languages", "en,uz,ru")
-    data.setdefault("rad_api_url", "https://rad-assistant.uz")
+    data.setdefault("rad_api_url", "https://api.rad-assistant.uz")
     data.setdefault("rad_api_key", "")
     data.setdefault("telegram_bot_token", "")
     data.setdefault("telegram_group_id", "")
@@ -564,7 +564,7 @@ class BridgeApp(tk.Tk):
             self.var_settle.set(str(self.cfg.get("study_settle_seconds") or 180))
             self.var_min_ser.set(str(self.cfg.get("min_series_count") or 4))
             self.var_auto_pull.set(bool(self.cfg.get("auto_pull_enabled", True)))
-            self.var_api_url.set(str(self.cfg.get("rad_api_url") or "https://rad-assistant.uz"))
+            self.var_api_url.set(str(self.cfg.get("rad_api_url") or "https://api.rad-assistant.uz"))
             self.var_api_key.set(str(self.cfg.get("rad_api_key") or ""))
             self.var_tg_group.set(str(self.cfg.get("telegram_group_id") or ""))
             for ent in entries:
@@ -621,7 +621,7 @@ class BridgeApp(tk.Tk):
                 "study_settle_seconds": float(self.var_settle.get().strip() or 180),
                 "min_series_count": max(1, int(self.var_min_ser.get().strip() or 4)),
                 "auto_pull_enabled": bool(self.var_auto_pull.get()),
-                "rad_api_url": self.var_api_url.get().strip() or "https://rad-assistant.uz",
+                "rad_api_url": self.var_api_url.get().strip() or "https://api.rad-assistant.uz",
                 "rad_api_key": self.var_api_key.get().strip(),
                 "telegram_bot_token": "",
                 "telegram_group_id": self.var_tg_group.get().strip(),

@@ -49,7 +49,7 @@ def process_completed_study(
     prog(35, f"📦 Qabul tugadi ({pat_id}): ZIP tayyorlanmoqda...")
 
     client = api_client or RadAssistantApiClient(
-        base_url=str(cfg.get("rad_api_url") or "https://rad-assistant.uz"),
+        base_url=str(cfg.get("rad_api_url") or "https://api.rad-assistant.uz"),
         api_key=str(cfg.get("rad_api_key") or ""),
         timeout=600,
     )

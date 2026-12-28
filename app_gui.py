@@ -38,7 +38,7 @@ from bridge.security import (
     set_settings_password_in_cfg,
     verify_settings_password,
 )
-from bridge.tray import TrayManager
+from bridge.tray import TrayManager, create_tray_icon_image
 from bridge.worker import process_completed_study
 from bridge.zip_and_telegram import DEFAULT_TG_API_BASE
 
@@ -137,8 +137,16 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4)")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4.1)")
         self.geometry("820x835")
+        self._win_icon_photo: Any = None
+        try:
+            from PIL import ImageTk
+
+            self._win_icon_photo = ImageTk.PhotoImage(create_tray_icon_image())
+            self.iconphoto(True, self._win_icon_photo)
+        except Exception:
+            pass
         self.cfg = load_cfg()
         self.receiver: DicomScpReceiver | None = None
         self.puller: MriAutoPuller | None = None
@@ -149,6 +157,7 @@ class BridgeApp(tk.Tk):
         self._prog_pulse = False
         self._prog_last_pct = 0
         self._prog_done_reset_ts = 0.0
+        self._show_evt_handle = _create_show_event()
         self.tray = TrayManager(
             on_show=lambda: self.after(0, self._restore_from_tray),
             on_exit=lambda: self.after(0, self._exit_from_tray),
@@ -157,6 +166,8 @@ class BridgeApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
 
         self._build_ui()
+        self.after(200, self.tray.start)
+        self.after(500, self._poll_show_event)
         self.after(1000, self._tick_progress_clock)
         self._log(f"🌐 Ushbu kompyuter LAN IP: {get_lan_ip()} (MRI qurilmasi sozlamasiga kiriting)")
         if not self.cfg.get("rad_api_key"):
@@ -917,8 +928,26 @@ class BridgeApp(tk.Tk):
 
     def _restore_from_tray(self) -> None:
         self.deiconify()
+        try:
+            self.state("normal")
+        except Exception:
+            pass
         self.lift()
+        try:
+            self.attributes("-topmost", True)
+            self.after(250, lambda: self.attributes("-topmost", False))
+        except Exception:
+            pass
         self.focus_force()
+
+    def _poll_show_event(self) -> None:
+        if os.name == "nt" and self._show_evt_handle:
+            try:
+                if ctypes.windll.kernel32.WaitForSingleObject(self._show_evt_handle, 0) == 0:
+                    self._restore_from_tray()
+            except Exception:
+                pass
+        self.after(500, self._poll_show_event)
 
     def _exit_from_tray(self) -> None:
         self._restore_from_tray()
@@ -940,11 +969,43 @@ class BridgeApp(tk.Tk):
             except Exception:
                 pass
             self.receiver = None
+        if os.name == "nt" and self._show_evt_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._show_evt_handle)
+            except Exception:
+                pass
+            self._show_evt_handle = None
         self.tray.stop()
         self.destroy()
 
 
 _SINGLE_INSTANCE_HANDLE: Any = None
+_SHOW_EVENT_NAME = "Local\\RadClinicMriBridgeShowEvent"
+
+
+def _create_show_event() -> Any:
+    if os.name != "nt":
+        return None
+    try:
+        return ctypes.windll.kernel32.CreateEventW(None, False, False, _SHOW_EVENT_NAME)
+    except Exception:
+        return None
+
+
+def _signal_existing_instance_show() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        evt = kernel32.OpenEventW(0x0002, False, _SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+        if not evt:
+            return False
+        try:
+            return bool(kernel32.SetEvent(evt))
+        finally:
+            kernel32.CloseHandle(evt)
+    except Exception:
+        return False
 
 
 def _acquire_single_instance_mutex() -> bool:
@@ -973,6 +1034,8 @@ def main() -> int:
     if args.headless:
         return run_headless()
     if not _acquire_single_instance_mutex():
+        if _signal_existing_instance_show():
+            return 0
         root = tk.Tk()
         root.withdraw()
         messagebox.showinfo(

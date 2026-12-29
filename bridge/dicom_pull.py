@@ -275,17 +275,18 @@ def test_mri_connection(
 
 
 class StudyCompletionTracker:
-    """3-layer study completion detector to avoid pulling in-progress MRI scans.
+    """Hybrid safe study completion detector to avoid pulling in-progress MRI scans.
 
     Rules:
     1) Ignore studies with `diagnostic_mr_series < min_series_count` (localizers/scouts/SR excluded).
     2) Reset stability timer whenever series/instance counts or latest series time change.
     3) Confirm study complete when EITHER:
-       - stable for `study_settle_seconds` (default 480s), OR
-       - a newer study (`study_time` strictly greater on same `study_date`, with real diagnostic MR series)
-         has started AND this study has been stable for `fast_finish_seconds` (default 90s).
-    4) Safety net: if a previously completed study gains >= 2 new diagnostic MR series later,
-       allow up to `max_auto_repulls` (default 1) automatic re-pull once it settles again.
+       - stable for `study_settle_seconds` (default 900s = 15 min, covers contrast pauses), OR
+       - a strictly newer patient (different `patient_id`, same `study_date`, strictly greater
+         `study_time`, and >= 2 real diagnostic MR series) has started AND this study has been
+         stable for `fast_finish_seconds` (default 180s = 3 min).
+    4) Default `max_auto_repulls = 0` prevents silent double-billing; newly added series on an
+       already-sent study are surfaced as `done_with_new_series` in `get_live_snapshot()`.
     """
 
     def __init__(
@@ -293,10 +294,10 @@ class StudyCompletionTracker:
         state_path: Path | str | None = None,
         *,
         min_series_count: int = 4,
-        study_settle_seconds: float = 480.0,
-        fast_finish_seconds: float = 90.0,
+        study_settle_seconds: float = 900.0,
+        fast_finish_seconds: float = 180.0,
         retry_cooldown_seconds: float = 120.0,
-        max_auto_repulls: int = 1,
+        max_auto_repulls: int = 0,
     ) -> None:
         self.state_path = Path(state_path) if state_path else None
         self.min_series_count = max(1, int(min_series_count))
@@ -353,6 +354,47 @@ class StudyCompletionTracker:
                 self._save()
         return added
 
+    @staticmethod
+    def _compute_newest_active_by_date(studies: list[dict[str, Any]]) -> dict[str, list[tuple[str, str, str]]]:
+        """Collect (study_time, patient_id, study_uid) tuples for active studies per date."""
+        active_by_date: dict[str, list[tuple[str, str, str]]] = {}
+        for st in studies:
+            uid = str(st.get("study_uid") or "").strip()
+            if not uid:
+                continue
+            d, t = _study_sort_key(st)
+            if not d:
+                continue
+            if "diagnostic_mr_series" in st:
+                is_active = _parse_int(st.get("diagnostic_mr_series")) >= 2
+            else:
+                is_active = _parse_int(st.get("num_series")) >= 2
+            if is_active:
+                pid = str(st.get("patient_id") or "").strip()
+                active_by_date.setdefault(d, []).append((t, pid, uid))
+        return active_by_date
+
+    @staticmethod
+    def _has_newer_patient(
+        sd: str,
+        st_time: str,
+        pid: str,
+        uid: str,
+        active_by_date: dict[str, list[tuple[str, str, str]]],
+    ) -> bool:
+        if not sd:
+            return False
+        pid_norm = str(pid or "").strip()
+        for other_t, other_pid, other_uid in active_by_date.get(sd, ()):
+            if other_uid == uid:
+                continue
+            if other_t <= st_time:
+                continue
+            if pid_norm and other_pid and other_pid == pid_norm:
+                continue
+            return True
+        return False
+
     def is_candidate_for_series_check(self, st: dict[str, Any]) -> bool:
         uid = str(st.get("study_uid") or "").strip()
         if not uid or _parse_int(st.get("num_series")) < 2:
@@ -368,13 +410,8 @@ class StudyCompletionTracker:
                 return time.time() >= float(prev.get("retry_after_ts") or 0.0)
             if p_status == "done":
                 pulled_diag = _parse_int(prev.get("pulled_diag_series"))
-                repull_cnt = _parse_int(prev.get("repull_count"))
                 pulled_ns = _parse_int(prev.get("pulled_num_series"))
-                return (
-                    pulled_diag > 0
-                    and repull_cnt < self.max_auto_repulls
-                    and _parse_int(st.get("num_series")) >= pulled_ns + 2
-                )
+                return pulled_diag > 0 and _parse_int(st.get("num_series")) >= pulled_ns + 2
             return True
 
     def evaluate(
@@ -387,18 +424,7 @@ class StudyCompletionTracker:
         ready: list[dict[str, Any]] = []
         logs: list[str] = []
 
-        # Precompute newest active study_time per date for fast-finish detection
-        newest_by_date: dict[str, str] = {}
-        for st in studies:
-            d, t = _study_sort_key(st)
-            if not d:
-                continue
-            if "diagnostic_mr_series" in st:
-                is_active = _parse_int(st.get("diagnostic_mr_series")) >= 1
-            else:
-                is_active = _parse_int(st.get("num_series")) >= 2
-            if is_active and t > newest_by_date.get(d, ""):
-                newest_by_date[d] = t
+        active_by_date = self._compute_newest_active_by_date(studies)
 
         with self._lock:
             for st in studies:
@@ -460,7 +486,9 @@ class StudyCompletionTracker:
 
                 stable_s = now - float(live["last_changed"])
                 sd, st_time = _study_sort_key(st)
-                newer_patient_started = bool(sd and st_time < newest_by_date.get(sd, ""))
+                newer_patient_started = self._has_newer_patient(
+                    sd, st_time, str(st.get("patient_id") or ""), uid, active_by_date
+                )
 
                 is_done = (stable_s >= self.study_settle_seconds) or (
                     newer_patient_started and stable_s >= self.fast_finish_seconds
@@ -483,6 +511,82 @@ class StudyCompletionTracker:
                     ready.append(st)
 
         return ready, logs
+
+    def get_live_snapshot(
+        self,
+        studies: list[dict[str, Any]],
+        *,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return a UI-friendly snapshot of the current active (or newest completed) study."""
+        now = time.time() if now_ts is None else float(now_ts)
+        sorted_studies = sorted(studies, key=_study_sort_key, reverse=True)
+        active_by_date = self._compute_newest_active_by_date(sorted_studies)
+
+        def _build_snap(st: dict[str, Any], status: str, prev: dict[str, Any] | None) -> dict[str, Any]:
+            uid = str(st.get("study_uid") or "").strip()
+            has_diag = "diagnostic_mr_series" in st
+            ns = _parse_int(st.get("num_series"))
+            ni = _parse_int(st.get("num_instances"))
+            diag_ns = _parse_int(st.get("diagnostic_mr_series")) if has_diag else ns
+            mr_ni = _parse_int(st.get("mr_instances")) if "mr_instances" in st else ni
+            sd, st_time = _study_sort_key(st)
+            pid = str(st.get("patient_id") or uid[-8:])
+            live = self._live.get(uid)
+            stable_s = max(0, int(now - float(live["last_changed"]))) if live else 0
+            newer_active = self._has_newer_patient(
+                sd, st_time, str(st.get("patient_id") or ""), uid, active_by_date
+            )
+            target_s = int(self.fast_finish_seconds if newer_active else self.study_settle_seconds)
+            return {
+                "study_uid": uid,
+                "patient_id": pid,
+                "patient_name": str(st.get("patient_name") or ""),
+                "study_date": sd,
+                "study_time": str(st.get("study_time") or ""),
+                "study_desc": str(st.get("study_desc") or ""),
+                "num_series": ns,
+                "diagnostic_mr_series": diag_ns,
+                "mr_instances": mr_ni,
+                "stable_seconds": stable_s,
+                "target_settle_seconds": target_s,
+                "newer_patient_active": newer_active,
+                "status": status,
+                "pulled_diag_series": _parse_int((prev or {}).get("pulled_diag_series")),
+                "raw_study": dict(st),
+            }
+
+        fallback_done: dict[str, Any] | None = None
+        with self._lock:
+            for st in sorted_studies:
+                uid = str(st.get("study_uid") or "").strip()
+                if not uid:
+                    continue
+                prev = self._persisted.get(uid)
+                p_status = str((prev or {}).get("status") or "")
+                if p_status == "seen_before_start":
+                    continue
+                if p_status == "done":
+                    if fallback_done is None:
+                        has_diag = "diagnostic_mr_series" in st
+                        diag_ns = _parse_int(st.get("diagnostic_mr_series")) if has_diag else _parse_int(st.get("num_series"))
+                        prev_diag = _parse_int((prev or {}).get("pulled_diag_series"))
+                        st_label = (
+                            "done_with_new_series"
+                            if has_diag and prev_diag > 0 and diag_ns >= prev_diag + 2
+                            else "done"
+                        )
+                        fallback_done = _build_snap(st, st_label, prev)
+                    continue
+                if p_status == "pulling":
+                    return _build_snap(st, "pulling", prev)
+                if p_status == "failed":
+                    return _build_snap(st, "failed", prev)
+                has_diag = "diagnostic_mr_series" in st
+                diag_ns = _parse_int(st.get("diagnostic_mr_series")) if has_diag else _parse_int(st.get("num_series"))
+                status = "waiting_settle" if diag_ns >= self.min_series_count else "scanning"
+                return _build_snap(st, status, prev)
+        return fallback_done
 
     def mark_pulling(self, study_uid: str, meta: dict[str, Any] | None = None) -> None:
         uid = str(study_uid or "").strip()
@@ -734,6 +838,7 @@ class MriAutoPuller:
         state_path: Path | str | None = None,
         on_cmove_begin: Callable[[str], None] | None = None,
         on_cmove_end: Callable[[str, bool], None] | None = None,
+        on_active_study: Callable[[dict[str, Any] | None], None] | None = None,
     ) -> None:
         self._get_cfg = get_cfg
         self._on_study_ready = on_study_ready
@@ -741,6 +846,7 @@ class MriAutoPuller:
         self._prog = on_progress or (lambda _p, _t: None)
         self._on_cmove_begin = on_cmove_begin
         self._on_cmove_end = on_cmove_end
+        self._on_active_study = on_active_study
         self.tracker = StudyCompletionTracker(state_path=state_path)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -780,8 +886,9 @@ class MriAutoPuller:
                 continue
 
             self.tracker.min_series_count = max(1, int(cfg.get("min_series_count") or 4))
-            self.tracker.study_settle_seconds = max(5.0, float(cfg.get("study_settle_seconds") or 480.0))
-            self.tracker.fast_finish_seconds = max(15.0, float(cfg.get("fast_finish_seconds") or 90.0))
+            self.tracker.study_settle_seconds = max(5.0, float(cfg.get("study_settle_seconds") or 900.0))
+            self.tracker.fast_finish_seconds = max(15.0, float(cfg.get("fast_finish_seconds") or 180.0))
+            self.tracker.max_auto_repulls = max(0, int(cfg.get("max_auto_repulls") or 0))
 
             try:
                 studies = query_mri_studies(host, port, remote_ae, local_ae, days_back=0, timeout=12)
@@ -816,6 +923,8 @@ class MriAutoPuller:
                 ready, logs = self.tracker.evaluate(studies)
                 for m in logs:
                     self._log(m)
+                if self._on_active_study:
+                    self._on_active_study(self.tracker.get_live_snapshot(studies))
 
                 for st in ready:
                     if self._stop_evt.is_set():
@@ -846,6 +955,8 @@ class MriAutoPuller:
                                 self._on_cmove_end(uid, ok_mv)
                         if ok_mv:
                             self.tracker.mark_done(uid, st)
+                            if self._on_active_study:
+                                self._on_active_study(self.tracker.get_live_snapshot(studies))
                         else:
                             self.tracker.mark_failed(uid, msg_mv)
                             self._log(f"❌ C-MOVE xato ({pid}): {msg_mv}")
@@ -865,6 +976,8 @@ class MriAutoPuller:
                             merged_meta = dict(st)
                             merged_meta.update(res.get("meta") or {})
                             self.tracker.mark_done(uid, merged_meta)
+                            if self._on_active_study:
+                                self._on_active_study(self.tracker.get_live_snapshot(studies))
                             info = {
                                 "study_uid": uid,
                                 "study_dir": res["study_dir"],

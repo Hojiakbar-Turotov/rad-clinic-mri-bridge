@@ -78,8 +78,9 @@ def load_cfg() -> dict[str, Any]:
     data.setdefault("mri_ae_title", "")
     data.setdefault("retrieve_mode", "C-MOVE")
     data.setdefault("poll_interval_seconds", 30)
-    data.setdefault("study_settle_seconds", 480)
-    data.setdefault("fast_finish_seconds", 90)
+    data.setdefault("study_settle_seconds", 900)
+    data.setdefault("fast_finish_seconds", 180)
+    data.setdefault("max_auto_repulls", 0)
     data.setdefault("min_series_count", 4)
     data.setdefault("pull_existing_on_start", False)
     data.setdefault("settings_password_salt", "")
@@ -140,8 +141,8 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.5.0)")
-        self.geometry("820x835")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.6.0)")
+        self.geometry("840x900")
         self._win_icon_photo: Any = None
         try:
             from PIL import ImageTk
@@ -160,6 +161,7 @@ class BridgeApp(tk.Tk):
         self._prog_pulse = False
         self._prog_last_pct = 0
         self._prog_done_reset_ts = 0.0
+        self._latest_study_snapshot: dict[str, Any] | None = None
         self._show_evt_handle = _create_show_event()
         self.tray = TrayManager(
             on_show=lambda: self.after(0, self._restore_from_tray),
@@ -296,6 +298,31 @@ class BridgeApp(tk.Tk):
         ttk.Button(btns_row2, text="📂 Qabul qilingan papka", command=self._open_incoming).pack(side="left", padx=4)
         ttk.Button(btns_row2, text="⬇️ Fonga yashirish", command=self._hide_to_tray).pack(side="left", padx=4)
 
+        active_box = ttk.LabelFrame(self, text="🩺 Hozirgi MRT tekshiruvi (Tezkor yuborish)")
+        active_box.pack(fill="x", padx=10, pady=(2, 4))
+        active_left = ttk.Frame(active_box)
+        active_left.pack(side="left", fill="x", expand=True, padx=8, pady=6)
+        self.lbl_active_patient = ttk.Label(
+            active_left,
+            text="🟢 Hozir faol MRT tekshiruvi kutilmoqda...",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_active_patient.pack(anchor="w")
+        self.lbl_active_detail = ttk.Label(
+            active_left,
+            text="Tekshiruv tugasa 15 daq barqarorlikdan so‘ng (yoki keyingi bemor kirsa 3 daq) avtomatik olinadi.",
+            font=("Segoe UI", 8),
+            foreground="#475569",
+        )
+        self.lbl_active_detail.pack(anchor="w", pady=(1, 0))
+        self.btn_send_now = ttk.Button(
+            active_box,
+            text="✅ Tekshiruv tugadi — Hozir yuborish",
+            command=self._send_active_study_now,
+            state="disabled",
+        )
+        self.btn_send_now.pack(side="right", padx=8, pady=6)
+
         prog_box = ttk.LabelFrame(self, text="Jarayon holati")
         prog_box.pack(fill="x", padx=10, pady=(2, 4))
         prog_top = ttk.Frame(prog_box)
@@ -311,8 +338,200 @@ class BridgeApp(tk.Tk):
 
         log_box = ttk.LabelFrame(self, text="Jonli jurnal")
         log_box.pack(fill="both", expand=True, padx=10, pady=5)
-        self.log_text = scrolledtext.ScrolledText(log_box, height=10, state="disabled", font=("Consolas", 9))
+        self.log_text = scrolledtext.ScrolledText(log_box, height=8, state="disabled", font=("Consolas", 9))
         self.log_text.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _on_active_study_update(self, snap: dict[str, Any] | None) -> None:
+        def _apply() -> None:
+            self._latest_study_snapshot = snap
+            if not snap:
+                self.lbl_active_patient.configure(text="🟢 Hozir faol MRT tekshiruvi kutilmoqda...")
+                self.lbl_active_detail.configure(
+                    text="Tekshiruv tugasa 15 daq barqarorlikdan so‘ng (yoki keyingi bemor kirsa 3 daq) avtomatik olinadi.",
+                    foreground="#475569",
+                )
+                self.btn_send_now.configure(state="disabled")
+                return
+            name = str(snap.get("patient_name") or "").strip()
+            pid = str(snap.get("patient_id") or "").strip()
+            desc = str(snap.get("study_desc") or "MRT").strip()
+            diag = int(snap.get("diagnostic_mr_series") or 0)
+            ns = int(snap.get("num_series") or 0)
+            mr_ni = int(snap.get("mr_instances") or 0)
+            stable = int(snap.get("stable_seconds") or 0)
+            target = int(snap.get("target_settle_seconds") or 900)
+            newer = bool(snap.get("newer_patient_active"))
+            status = str(snap.get("status") or "")
+            pulled_diag = int(snap.get("pulled_diag_series") or 0)
+
+            self.lbl_active_patient.configure(text=f"👤 {name or pid} ({pid}) — {desc}")
+            if status == "scanning":
+                detail = f"🔄 Skan davom etmoqda: {diag} diagnostik / {ns} jami seriya ({mr_ni} fayl)"
+                color = "#0284c7"
+                btn_state = "normal"
+            elif status == "waiting_settle":
+                rem = max(0, target - stable)
+                why = "keyingi bemor boshlandi" if newer else f"{max(1, target // 60)} daq himoya"
+                detail = (
+                    f"⏳ Barqaror: {stable // 60}m {stable % 60:02d}s · "
+                    f"Avto-olishgacha ~{rem // 60}m {rem % 60:02d}s ({why}) · {diag} seriya"
+                )
+                color = "#b45309"
+                btn_state = "normal"
+            elif status == "pulling":
+                detail = f"📤 MRI dan yuklanmoqda... ({diag} diagnostik seriya)"
+                color = "#0284c7"
+                btn_state = "disabled"
+            elif status == "done_with_new_series":
+                detail = f"⚠️ Yangi seriyalar qo‘shildi ({pulled_diag} → {diag}) — to‘liq qayta yuborish uchun tugmani bosing!"
+                color = "#dc2626"
+                btn_state = "normal"
+            elif status == "done":
+                detail = f"✅ Yuborilgan ({diag} diagnostik seriya, {mr_ni} fayl) — kerak bo‘lsa qayta yuborish mumkin"
+                color = "#15803d"
+                btn_state = "normal"
+            elif status == "failed":
+                detail = f"❌ Oxirgi yuklashda xato — qayta yuborish uchun tugmani bosing ({diag} seriya)"
+                color = "#dc2626"
+                btn_state = "normal"
+            else:
+                detail = f"ℹ️ {diag} diagnostik / {ns} jami seriya ({mr_ni} fayl)"
+                color = "#475569"
+                btn_state = "normal"
+
+            self.lbl_active_detail.configure(text=detail, foreground=color)
+            self.btn_send_now.configure(state=btn_state)
+
+        self.after(0, _apply)
+
+    def _send_active_study_now(self) -> None:
+        snap = self._latest_study_snapshot
+        if not snap:
+            return
+        st = snap.get("raw_study")
+        if not isinstance(st, dict) or not st.get("study_uid"):
+            return
+        self._trigger_manual_pull(st, confirm_prompt=True)
+
+    def _trigger_manual_pull(self, st: dict[str, Any], *, confirm_prompt: bool = False) -> None:
+        cfg = self._get_effective_cfg()
+        uid = str(st.get("study_uid") or "").strip()
+        if not uid:
+            return
+        pid = str(st.get("patient_id") or uid[-8:])
+        pname = str(st.get("patient_name") or pid)
+        diag_ns = int(st.get("diagnostic_mr_series") or st.get("num_series") or 0)
+        if confirm_prompt:
+            if not messagebox.askyesno(
+                "Tekshiruvni hozir yuborish",
+                f"{pname} ({pid})\n"
+                f"Diagnostik seriyalar: {diag_ns} ta\n\n"
+                "Tekshiruv to‘liq yakunlanganiga ishonchingiz komilmi?\n"
+                "Hozir yuklab olib, AI xulosa tayyorlashga yuborilsinmi?",
+                parent=self,
+            ):
+                return
+
+        mode = str(cfg.get("retrieve_mode") or "C-MOVE").strip().upper()
+        if mode == "C-MOVE" and self.receiver is None:
+            self._toggle_server()
+        if mode == "C-MOVE" and self.receiver is not None:
+            self.receiver.allow_study_repull(uid)
+        if self.puller is not None:
+            self.puller.tracker.mark_pulling(uid, st)
+
+        def _check_cmove_idle() -> None:
+            if (
+                self.receiver is not None
+                and self.receiver.tracker.active_count() == 0
+                and self._prog_active
+                and self._prog_last_pct <= 30
+            ):
+                self._prog_active = False
+                self._prog_last_pct = 0
+                self._prog_done_reset_ts = 0.0
+                self.progress_bar["value"] = 0
+                self.lbl_prog_pct.configure(text="0%", foreground="#0284c7")
+                self.lbl_prog_stage.configure(text="🟢 Kutish rejimida — MRI monitoring faol")
+                self.lbl_prog_heartbeat.configure(text="● Monitoring faol", foreground="#16a34a")
+
+        def _do_pull() -> None:
+            try:
+                if mode == "C-MOVE":
+                    self._log(f"📥 Qo‘lda C-MOVE so‘ralmoqda ({pid})...")
+                    self._set_progress(5, f"📤 C-MOVE so‘ralmoqda ({pid})...")
+                    ok = False
+                    msg = ""
+                    if self.receiver is not None:
+                        self.receiver.begin_cmove_pull(uid)
+                    try:
+                        ok, msg = retrieve_study_cmove(
+                            cfg["mri_host"],
+                            int(cfg["mri_port"]),
+                            cfg["mri_ae_title"],
+                            cfg["ae_title"],
+                            cfg["ae_title"],
+                            uid,
+                            on_log=self._log,
+                            on_progress=self._set_progress,
+                        )
+                    finally:
+                        if self.receiver is not None:
+                            self.receiver.end_cmove_pull(uid, ok)
+                    self._log(msg if ok else f"❌ {msg}")
+                    if not ok:
+                        if self.puller is not None:
+                            self.puller.tracker.mark_failed(uid, msg)
+                        self._set_progress(0, f"❌ {msg[:80]}")
+                    else:
+                        if self.puller is not None:
+                            self.puller.tracker.mark_done(uid, st)
+                        self.after(3500, _check_cmove_idle)
+                else:
+                    self._log(f"📥 Qo‘lda yuklanmoqda ({pid})...")
+                    self._set_progress(5, f"📥 C-GET yuklanmoqda ({pid})...")
+                    res = retrieve_study_cget(
+                        cfg["mri_host"],
+                        int(cfg["mri_port"]),
+                        cfg["mri_ae_title"],
+                        cfg["ae_title"],
+                        uid,
+                        Path(cfg["incoming_dir"]),
+                        reject_ct=bool(cfg.get("reject_ct", True)),
+                        on_log=self._log,
+                        on_progress=self._set_progress,
+                    )
+                    if res.get("ok"):
+                        merged_meta = dict(st)
+                        merged_meta.update(res.get("meta") or {})
+                        if self.puller is not None:
+                            self.puller.tracker.mark_done(uid, merged_meta)
+                        info = {
+                            "study_uid": uid,
+                            "study_dir": res["study_dir"],
+                            "file_count": res["file_count"],
+                            "meta": merged_meta,
+                        }
+                        process_completed_study(
+                            res["study_dir"],
+                            info,
+                            cfg,
+                            log_fn=self._log,
+                            on_progress=self._set_progress,
+                        )
+                    else:
+                        err_txt = str(res.get("error") or "C-GET bo‘sh")
+                        if self.puller is not None:
+                            self.puller.tracker.mark_failed(uid, err_txt)
+                        self._log(f"❌ C-GET bo‘sh ({pid}): {err_txt}")
+                        self._set_progress(0, f"❌ C-GET bo‘sh ({pid})")
+            except Exception as exc:
+                if self.puller is not None:
+                    self.puller.tracker.mark_failed(uid, str(exc))
+                self._log(f"❌ Yuklash xatosi ({pid}): {exc}")
+                self._set_progress(0, f"❌ Yuklash xatosi ({pid})")
+
+        threading.Thread(target=_do_pull, daemon=True).start()
 
     def _set_progress(self, pct: int, text: str) -> None:
         clamped = max(0, min(100, int(pct)))
@@ -564,7 +783,7 @@ class BridgeApp(tk.Tk):
             self.var_mri_port.set(str(self.cfg.get("mri_port") or 104))
             self.var_mri_ae.set(str(self.cfg.get("mri_ae_title") or ""))
             self.var_ret_mode.set(str(self.cfg.get("retrieve_mode") or "C-GET"))
-            self.var_settle.set(str(self.cfg.get("study_settle_seconds") or 480))
+            self.var_settle.set(str(self.cfg.get("study_settle_seconds") or 900))
             self.var_min_ser.set(str(self.cfg.get("min_series_count") or 4))
             self.var_auto_pull.set(bool(self.cfg.get("auto_pull_enabled", True)))
             self.var_api_url.set(str(self.cfg.get("rad_api_url") or "https://api.rad-assistant.uz"))
@@ -621,7 +840,7 @@ class BridgeApp(tk.Tk):
                 "mri_port": int(self.var_mri_port.get().strip() or 104),
                 "mri_ae_title": self.var_mri_ae.get().strip(),
                 "retrieve_mode": self.var_ret_mode.get().strip().upper() or "C-GET",
-                "study_settle_seconds": float(self.var_settle.get().strip() or 480),
+                "study_settle_seconds": float(self.var_settle.get().strip() or 900),
                 "min_series_count": max(1, int(self.var_min_ser.get().strip() or 4)),
                 "auto_pull_enabled": bool(self.var_auto_pull.get()),
                 "rad_api_url": self.var_api_url.get().strip() or "https://api.rad-assistant.uz",
@@ -702,95 +921,8 @@ class BridgeApp(tk.Tk):
             st = studies_map.get(sel[0])
             if not st:
                 return
-            uid = st["study_uid"]
-            pid = st.get("patient_id") or uid[-8:]
-            mode = str(cfg.get("retrieve_mode") or "C-MOVE").strip().upper()
             win.destroy()
-
-            if mode == "C-MOVE" and self.receiver is None:
-                self._toggle_server()
-            if mode == "C-MOVE" and self.receiver is not None:
-                self.receiver.allow_study_repull(uid)
-
-            def _check_cmove_idle() -> None:
-                if (
-                    self.receiver is not None
-                    and self.receiver.tracker.active_count() == 0
-                    and self._prog_active
-                    and self._prog_last_pct <= 30
-                ):
-                    self._prog_active = False
-                    self._prog_last_pct = 0
-                    self._prog_done_reset_ts = 0.0
-                    self.progress_bar["value"] = 0
-                    self.lbl_prog_pct.configure(text="0%", foreground="#0284c7")
-                    self.lbl_prog_stage.configure(text="🟢 Kutish rejimida — MRI monitoring faol")
-                    self.lbl_prog_heartbeat.configure(text="● Monitoring faol", foreground="#16a34a")
-
-            def _do_pull() -> None:
-                try:
-                    if mode == "C-MOVE":
-                        self._log(f"📥 Qo‘lda C-MOVE so‘ralmoqda ({pid})...")
-                        self._set_progress(5, f"📤 C-MOVE so‘ralmoqda ({pid})...")
-                        ok = False
-                        msg = ""
-                        if self.receiver is not None:
-                            self.receiver.begin_cmove_pull(uid)
-                        try:
-                            ok, msg = retrieve_study_cmove(
-                                cfg["mri_host"],
-                                int(cfg["mri_port"]),
-                                cfg["mri_ae_title"],
-                                cfg["ae_title"],
-                                cfg["ae_title"],
-                                uid,
-                                on_log=self._log,
-                                on_progress=self._set_progress,
-                            )
-                        finally:
-                            if self.receiver is not None:
-                                self.receiver.end_cmove_pull(uid, ok)
-                        self._log(msg if ok else f"❌ {msg}")
-                        if not ok:
-                            self._set_progress(0, f"❌ {msg[:80]}")
-                        else:
-                            self.after(3500, _check_cmove_idle)
-                    else:
-                        self._log(f"📥 Qo‘lda yuklanmoqda ({pid})...")
-                        self._set_progress(5, f"📥 C-GET yuklanmoqda ({pid})...")
-                        res = retrieve_study_cget(
-                            cfg["mri_host"],
-                            int(cfg["mri_port"]),
-                            cfg["mri_ae_title"],
-                            cfg["ae_title"],
-                            uid,
-                            Path(cfg["incoming_dir"]),
-                            reject_ct=bool(cfg.get("reject_ct", True)),
-                            on_log=self._log,
-                            on_progress=self._set_progress,
-                        )
-                        if res.get("ok"):
-                            info = {
-                                "study_uid": uid,
-                                "study_dir": res["study_dir"],
-                                "file_count": res["file_count"],
-                                "meta": res.get("meta") or st,
-                            }
-                            process_completed_study(
-                                res["study_dir"],
-                                info,
-                                cfg,
-                                log_fn=self._log,
-                                on_progress=self._set_progress,
-                            )
-                        else:
-                            self._log(f"❌ C-GET bo‘sh ({pid}): {res.get('error')}")
-                            self._set_progress(0, f"❌ C-GET bo‘sh ({pid})")
-                except Exception as exc:
-                    self._log(f"❌ Yuklash xatosi ({pid}): {exc}")
-                    self._set_progress(0, f"❌ Yuklash xatosi ({pid})")
-
-            threading.Thread(target=_do_pull, daemon=True).start()
+            self._trigger_manual_pull(st, confirm_prompt=False)
 
         btn_f = ttk.Frame(win)
         btn_f.pack(fill="x", padx=12, pady=(0, 10))
@@ -930,6 +1062,7 @@ class BridgeApp(tk.Tk):
                         state_path=STATE_PATH,
                         on_cmove_begin=self.receiver.begin_cmove_pull,
                         on_cmove_end=self.receiver.end_cmove_pull,
+                        on_active_study=self._on_active_study_update,
                     )
                     self.puller.start()
                 self.btn_toggle.configure(text="⏹ Serverni to‘xtatish")

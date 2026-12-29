@@ -31,6 +31,19 @@ MR_GET_SOP_CLASSES: tuple[str, ...] = (
 )
 
 SILENT_HELPER_MODALITIES = {"SR", "PR", "KO", "OT", "SC", "SEG", "REG"}
+_NON_DIAGNOSTIC_DESC_RE = re.compile(
+    r"(locali[zs]er|scout|survey|autoalign|calibrat|3[-_ ]?pl|\bloc\b|phoenix)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_diagnostic_series(modality: str, series_desc: str) -> bool:
+    mod = str(modality or "").strip().upper()
+    if mod in SILENT_HELPER_MODALITIES:
+        return True
+    if mod and mod not in ("MR", "MRI"):
+        return True
+    return bool(_NON_DIAGNOSTIC_DESC_RE.search(str(series_desc or "").strip()))
 
 
 def _safe_name(val: str) -> str:
@@ -130,6 +143,81 @@ def query_mri_studies(
     return studies
 
 
+def query_study_series_summary(
+    host: str,
+    port: int,
+    remote_ae: str,
+    local_ae: str,
+    study_uid: str,
+    *,
+    timeout: int = 12,
+) -> dict[str, Any]:
+    """Query SERIES-level metadata for one study to count real diagnostic MR series."""
+    host = str(host or "").strip()
+    remote_ae = str(remote_ae or "").strip()
+    local_ae = str(local_ae or "RAD_BRIDGE").strip() or "RAD_BRIDGE"
+    uid = str(study_uid or "").strip()
+    if not host or not remote_ae or not uid:
+        raise ValueError("MRI IP, AE Title yoki StudyInstanceUID ko‘rsatilmagan.")
+
+    ae = AE(ae_title=local_ae[:16])
+    ae.acse_timeout = timeout
+    ae.dimse_timeout = timeout
+    ae.network_timeout = timeout
+    ae.add_requested_context(StudyRootQueryRetrieveInformationModelFind)
+
+    assoc = ae.associate(host, int(port), ae_title=remote_ae[:16])
+    if not assoc.is_established:
+        raise ConnectionError(f"MRI ({host}:{port}, AE={remote_ae}) bilan SERIES C-FIND aloqa o‘rnatilmadi.")
+
+    total_series = 0
+    total_instances = 0
+    mr_series = 0
+    diagnostic_mr_series = 0
+    mr_instances = 0
+    latest_series_time = ""
+    try:
+        ds = Dataset()
+        ds.QueryRetrieveLevel = "SERIES"
+        ds.StudyInstanceUID = uid
+        ds.SeriesInstanceUID = ""
+        ds.SeriesNumber = ""
+        ds.SeriesTime = ""
+        ds.Modality = ""
+        ds.SeriesDescription = ""
+        ds.NumberOfSeriesRelatedInstances = ""
+
+        for status, ident in assoc.send_c_find(ds, StudyRootQueryRetrieveInformationModelFind):
+            if status and status.Status in (0xFF00, 0xFF01) and ident is not None:
+                total_series += 1
+                mod = str(getattr(ident, "Modality", "") or "").strip().upper()
+                desc = str(getattr(ident, "SeriesDescription", "") or "").strip()
+                n_inst = _parse_int(getattr(ident, "NumberOfSeriesRelatedInstances", 0))
+                total_instances += n_inst
+
+                st_raw = re.sub(r"\D+", "", str(getattr(ident, "SeriesTime", "") or ""))[:6]
+                if len(st_raw) == 6 and st_raw > latest_series_time:
+                    latest_series_time = st_raw
+
+                if mod in ("", "MR", "MRI"):
+                    mr_series += 1
+                    mr_instances += n_inst
+                    if not _is_non_diagnostic_series(mod, desc):
+                        diagnostic_mr_series += 1
+    finally:
+        if assoc.is_established:
+            assoc.release()
+
+    return {
+        "total_series": total_series,
+        "total_instances": total_instances,
+        "mr_series": mr_series,
+        "diagnostic_mr_series": diagnostic_mr_series,
+        "mr_instances": mr_instances,
+        "latest_series_time": latest_series_time,
+    }
+
+
 def test_mri_connection(
     host: str,
     port: int,
@@ -190,12 +278,14 @@ class StudyCompletionTracker:
     """3-layer study completion detector to avoid pulling in-progress MRI scans.
 
     Rules:
-    1) Ignore studies with `num_series < min_series_count` (localizer-only / just started).
-    2) Reset stability timer whenever `num_series` OR `num_instances` changes.
+    1) Ignore studies with `diagnostic_mr_series < min_series_count` (localizers/scouts/SR excluded).
+    2) Reset stability timer whenever series/instance counts or latest series time change.
     3) Confirm study complete when EITHER:
-       - stable for `study_settle_seconds` (default 180s), OR
-       - a newer study (`study_time` strictly greater on same `study_date`, `num_series >= 2`)
-         has started AND this study has been stable for `fast_finish_seconds` (default 30s).
+       - stable for `study_settle_seconds` (default 480s), OR
+       - a newer study (`study_time` strictly greater on same `study_date`, with real diagnostic MR series)
+         has started AND this study has been stable for `fast_finish_seconds` (default 90s).
+    4) Safety net: if a previously completed study gains >= 2 new diagnostic MR series later,
+       allow up to `max_auto_repulls` (default 1) automatic re-pull once it settles again.
     """
 
     def __init__(
@@ -203,15 +293,17 @@ class StudyCompletionTracker:
         state_path: Path | str | None = None,
         *,
         min_series_count: int = 4,
-        study_settle_seconds: float = 180.0,
-        fast_finish_seconds: float = 30.0,
+        study_settle_seconds: float = 480.0,
+        fast_finish_seconds: float = 90.0,
         retry_cooldown_seconds: float = 120.0,
+        max_auto_repulls: int = 1,
     ) -> None:
         self.state_path = Path(state_path) if state_path else None
         self.min_series_count = max(1, int(min_series_count))
         self.study_settle_seconds = max(5.0, float(study_settle_seconds))
         self.fast_finish_seconds = max(5.0, float(fast_finish_seconds))
         self.retry_cooldown_seconds = max(10.0, float(retry_cooldown_seconds))
+        self.max_auto_repulls = max(0, int(max_auto_repulls))
         self._lock = threading.Lock()
         self._persisted: dict[str, dict[str, Any]] = {}
         self._live: dict[str, dict[str, Any]] = {}
@@ -261,6 +353,30 @@ class StudyCompletionTracker:
                 self._save()
         return added
 
+    def is_candidate_for_series_check(self, st: dict[str, Any]) -> bool:
+        uid = str(st.get("study_uid") or "").strip()
+        if not uid or _parse_int(st.get("num_series")) < 2:
+            return False
+        with self._lock:
+            prev = self._persisted.get(uid)
+            if not prev:
+                return True
+            p_status = str(prev.get("status") or "")
+            if p_status in ("seen_before_start", "pulling"):
+                return False
+            if p_status == "failed":
+                return time.time() >= float(prev.get("retry_after_ts") or 0.0)
+            if p_status == "done":
+                pulled_diag = _parse_int(prev.get("pulled_diag_series"))
+                repull_cnt = _parse_int(prev.get("repull_count"))
+                pulled_ns = _parse_int(prev.get("pulled_num_series"))
+                return (
+                    pulled_diag > 0
+                    and repull_cnt < self.max_auto_repulls
+                    and _parse_int(st.get("num_series")) >= pulled_ns + 2
+                )
+            return True
+
     def evaluate(
         self,
         studies: list[dict[str, Any]],
@@ -275,37 +391,71 @@ class StudyCompletionTracker:
         newest_by_date: dict[str, str] = {}
         for st in studies:
             d, t = _study_sort_key(st)
-            if _parse_int(st.get("num_series")) >= 2 and d:
-                if t > newest_by_date.get(d, ""):
-                    newest_by_date[d] = t
+            if not d:
+                continue
+            if "diagnostic_mr_series" in st:
+                is_active = _parse_int(st.get("diagnostic_mr_series")) >= 1
+            else:
+                is_active = _parse_int(st.get("num_series")) >= 2
+            if is_active and t > newest_by_date.get(d, ""):
+                newest_by_date[d] = t
 
         with self._lock:
             for st in studies:
                 uid = str(st.get("study_uid") or "").strip()
                 if not uid:
                     continue
+                has_diag = "diagnostic_mr_series" in st
+                ns = _parse_int(st.get("num_series"))
+                ni = _parse_int(st.get("num_instances"))
+                diag_ns = _parse_int(st.get("diagnostic_mr_series")) if has_diag else ns
+                mr_ns = _parse_int(st.get("mr_series")) if "mr_series" in st else ns
+                mr_ni = _parse_int(st.get("mr_instances")) if "mr_instances" in st else ni
+                latest_st = str(st.get("latest_series_time") or "").strip()
+                pid = str(st.get("patient_id") or uid[-8:])
+
                 prev = self._persisted.get(uid)
+                is_repull = False
+                prev_repull_count = 0
                 if prev:
                     p_status = str(prev.get("status") or "")
-                    if p_status in ("done", "pulling", "seen_before_start"):
+                    prev_repull_count = _parse_int(prev.get("repull_count"))
+                    if p_status in ("pulling", "seen_before_start"):
                         continue
+                    if p_status == "done":
+                        prev_diag = _parse_int(prev.get("pulled_diag_series"))
+                        if (
+                            has_diag
+                            and prev_diag > 0
+                            and prev_repull_count < self.max_auto_repulls
+                            and diag_ns >= prev_diag + 2
+                        ):
+                            is_repull = True
+                        else:
+                            continue
                     if p_status == "failed":
                         retry_at = float(prev.get("retry_after_ts") or 0.0)
                         if now < retry_at:
                             continue
 
-                ns = _parse_int(st.get("num_series"))
-                ni = _parse_int(st.get("num_instances"))
-                pid = str(st.get("patient_id") or uid[-8:])
-
-                if ns < self.min_series_count:
-                    self._live[uid] = {"ns": ns, "ni": ni, "last_changed": now}
+                sig = (ns, ni, mr_ns, diag_ns, mr_ni, latest_st)
+                if diag_ns < self.min_series_count:
+                    live = self._live.get(uid)
+                    if ns >= 2 and (live is None or live.get("sig") != sig):
+                        logs.append(f"⏳ Skan davom etmoqda: {pid} ({diag_ns}/{self.min_series_count} diagnostik seriya, jami {ns})")
+                    self._live[uid] = {"sig": sig, "last_changed": now}
                     continue
 
                 live = self._live.get(uid)
-                if live is None or live["ns"] != ns or live["ni"] != ni:
-                    self._live[uid] = {"ns": ns, "ni": ni, "last_changed": now}
-                    logs.append(f"⏳ Skan davom etmoqda: {pid} ({ns} seriya, {ni} fayl)")
+                if live is None or live.get("sig") != sig:
+                    self._live[uid] = {"sig": sig, "last_changed": now}
+                    if is_repull:
+                        prev_diag = _parse_int((prev or {}).get("pulled_diag_series"))
+                        logs.append(
+                            f"🔄 Qo‘shimcha diagnostik seriyalar aniqlandi: {pid} ({prev_diag} → {diag_ns} seriya)..."
+                        )
+                    else:
+                        logs.append(f"⏳ Skan davom etmoqda: {pid} ({diag_ns} diagnostik / {ns} jami seriya, {mr_ni} fayl)")
                     continue
 
                 stable_s = now - float(live["last_changed"])
@@ -325,10 +475,11 @@ class StudyCompletionTracker:
                         "status": "pulling",
                         "patient_id": pid,
                         "study_date": sd,
+                        "repull_count": prev_repull_count + (1 if is_repull else 0),
                         "updated_at": _utc_now_iso(),
                     }
                     self._save()
-                    logs.append(f"✅ Yakunlandi: {pid} ({ns} seriya, {ni} fayl — {reason})")
+                    logs.append(f"✅ Yakunlandi: {pid} ({diag_ns} diagnostik / {ns} jami seriya, {mr_ni} fayl — {reason})")
                     ready.append(st)
 
         return ready, logs
@@ -350,13 +501,27 @@ class StudyCompletionTracker:
         uid = str(study_uid or "").strip()
         if not uid:
             return
+        m = meta or {}
         with self._lock:
-            self._persisted[uid] = {
+            existing = self._persisted.get(uid) or {}
+            record: dict[str, Any] = {
                 "status": "done",
-                "patient_id": str((meta or {}).get("patient_id") or ""),
-                "study_date": str((meta or {}).get("study_date") or ""),
+                "patient_id": str(m.get("patient_id") or existing.get("patient_id") or ""),
+                "study_date": str(m.get("study_date") or existing.get("study_date") or ""),
+                "repull_count": _parse_int(existing.get("repull_count")),
                 "updated_at": _utc_now_iso(),
             }
+            if "num_series" in m:
+                record["pulled_num_series"] = _parse_int(m.get("num_series"))
+            if "num_instances" in m:
+                record["pulled_num_instances"] = _parse_int(m.get("num_instances"))
+            if "mr_series" in m:
+                record["pulled_mr_series"] = _parse_int(m.get("mr_series"))
+            if "diagnostic_mr_series" in m:
+                record["pulled_diag_series"] = _parse_int(m.get("diagnostic_mr_series"))
+            if "mr_instances" in m:
+                record["pulled_mr_instances"] = _parse_int(m.get("mr_instances"))
+            self._persisted[uid] = record
             self._live.pop(uid, None)
             self._save()
 
@@ -539,6 +704,10 @@ def retrieve_study_cmove(
                     pct = int(5 + 25 * (completed / total))
                     prog(min(29, pct), f"📥 MRI dan olinmoqda: {completed}/{total} fayl")
         if final_status in (0x0000, 0xB000):
+            if completed == 0:
+                return False, f"C-MOVE da 0 ta fayl yuborildi (xato={failed})."
+            if final_status == 0xB000 and failed > 0 and failed >= completed:
+                return False, f"C-MOVE qisman uzildi ({completed} ta keldi, {failed} ta xato)."
             prog(30, f"📥 MRI dan olindi ({completed} ta fayl) — yakunlanishi kutilmoqda...")
             if failed:
                 log(f"⚠️ C-MOVE yakunlandi ({completed} ta yuborildi, {failed} ta xato).")
@@ -563,11 +732,15 @@ class MriAutoPuller:
         on_log: Callable[[str], None] | None = None,
         on_progress: Callable[[int, str], None] | None = None,
         state_path: Path | str | None = None,
+        on_cmove_begin: Callable[[str], None] | None = None,
+        on_cmove_end: Callable[[str, bool], None] | None = None,
     ) -> None:
         self._get_cfg = get_cfg
         self._on_study_ready = on_study_ready
         self._log = on_log or (lambda _m: None)
         self._prog = on_progress or (lambda _p, _t: None)
+        self._on_cmove_begin = on_cmove_begin
+        self._on_cmove_end = on_cmove_end
         self.tracker = StudyCompletionTracker(state_path=state_path)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -607,7 +780,8 @@ class MriAutoPuller:
                 continue
 
             self.tracker.min_series_count = max(1, int(cfg.get("min_series_count") or 4))
-            self.tracker.study_settle_seconds = max(5.0, float(cfg.get("study_settle_seconds") or 180.0))
+            self.tracker.study_settle_seconds = max(5.0, float(cfg.get("study_settle_seconds") or 480.0))
+            self.tracker.fast_finish_seconds = max(15.0, float(cfg.get("fast_finish_seconds") or 90.0))
 
             try:
                 studies = query_mri_studies(host, port, remote_ae, local_ae, days_back=0, timeout=12)
@@ -619,6 +793,25 @@ class MriAutoPuller:
                             self._log(f"ℹ️ Ishga tushishdan oldingi {n_seed} ta MRT o‘tkazib yuborildi — yangi yakunlanganlar olinadi.")
                         self._stop_evt.wait(poll_s)
                         continue
+
+                newest_uids = {
+                    st["study_uid"]
+                    for st in studies[:2]
+                    if st.get("study_uid") and _parse_int(st.get("num_series")) >= 2
+                }
+                for st in studies:
+                    uid = str(st.get("study_uid") or "").strip()
+                    if not uid:
+                        continue
+                    if self.tracker.is_candidate_for_series_check(st) or uid in newest_uids:
+                        try:
+                            s_info = query_study_series_summary(host, port, remote_ae, local_ae, uid, timeout=12)
+                            st["mr_series"] = s_info["mr_series"]
+                            st["diagnostic_mr_series"] = s_info["diagnostic_mr_series"]
+                            st["mr_instances"] = s_info["mr_instances"]
+                            st["latest_series_time"] = s_info["latest_series_time"]
+                        except Exception as s_exc:
+                            self._log(f"⚠️ SERIES tekshiruv xatosi ({st.get('patient_id') or uid[-8:]}): {s_exc}")
 
                 ready, logs = self.tracker.evaluate(studies)
                 for m in logs:
@@ -633,16 +826,24 @@ class MriAutoPuller:
                     if mode == "C-MOVE":
                         self._log(f"📤 Avto C-MOVE boshlandi ({pid})...")
                         self._prog(5, f"📤 Avto C-MOVE boshlandi ({pid})...")
-                        ok_mv, msg_mv = retrieve_study_cmove(
-                            host,
-                            port,
-                            remote_ae,
-                            local_ae,
-                            local_ae,
-                            uid,
-                            on_log=self._log,
-                            on_progress=self._prog,
-                        )
+                        ok_mv = False
+                        msg_mv = ""
+                        if self._on_cmove_begin:
+                            self._on_cmove_begin(uid)
+                        try:
+                            ok_mv, msg_mv = retrieve_study_cmove(
+                                host,
+                                port,
+                                remote_ae,
+                                local_ae,
+                                local_ae,
+                                uid,
+                                on_log=self._log,
+                                on_progress=self._prog,
+                            )
+                        finally:
+                            if self._on_cmove_end:
+                                self._on_cmove_end(uid, ok_mv)
                         if ok_mv:
                             self.tracker.mark_done(uid, st)
                         else:
@@ -661,12 +862,14 @@ class MriAutoPuller:
                             on_progress=self._prog,
                         )
                         if res.get("ok"):
-                            self.tracker.mark_done(uid, res.get("meta") or st)
+                            merged_meta = dict(st)
+                            merged_meta.update(res.get("meta") or {})
+                            self.tracker.mark_done(uid, merged_meta)
                             info = {
                                 "study_uid": uid,
                                 "study_dir": res["study_dir"],
                                 "file_count": res["file_count"],
-                                "meta": res.get("meta") or st,
+                                "meta": merged_meta,
                             }
                             threading.Thread(
                                 target=self._on_study_ready,

@@ -78,7 +78,8 @@ def load_cfg() -> dict[str, Any]:
     data.setdefault("mri_ae_title", "")
     data.setdefault("retrieve_mode", "C-MOVE")
     data.setdefault("poll_interval_seconds", 30)
-    data.setdefault("study_settle_seconds", 180)
+    data.setdefault("study_settle_seconds", 480)
+    data.setdefault("fast_finish_seconds", 90)
     data.setdefault("min_series_count", 4)
     data.setdefault("pull_existing_on_start", False)
     data.setdefault("settings_password_salt", "")
@@ -121,6 +122,8 @@ def run_headless() -> int:
             on_study_ready=_on_done,
             on_log=lambda m: print(m, flush=True),
             state_path=STATE_PATH,
+            on_cmove_begin=receiver.begin_cmove_pull,
+            on_cmove_end=receiver.end_cmove_pull,
         )
         puller.start()
 
@@ -137,7 +140,7 @@ def run_headless() -> int:
 class BridgeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.4.3)")
+        self.title("RadClinic MRI Bridge — DICOM → API → Telegram (v2.5.0)")
         self.geometry("820x835")
         self._win_icon_photo: Any = None
         try:
@@ -561,7 +564,7 @@ class BridgeApp(tk.Tk):
             self.var_mri_port.set(str(self.cfg.get("mri_port") or 104))
             self.var_mri_ae.set(str(self.cfg.get("mri_ae_title") or ""))
             self.var_ret_mode.set(str(self.cfg.get("retrieve_mode") or "C-GET"))
-            self.var_settle.set(str(self.cfg.get("study_settle_seconds") or 180))
+            self.var_settle.set(str(self.cfg.get("study_settle_seconds") or 480))
             self.var_min_ser.set(str(self.cfg.get("min_series_count") or 4))
             self.var_auto_pull.set(bool(self.cfg.get("auto_pull_enabled", True)))
             self.var_api_url.set(str(self.cfg.get("rad_api_url") or "https://api.rad-assistant.uz"))
@@ -618,7 +621,7 @@ class BridgeApp(tk.Tk):
                 "mri_port": int(self.var_mri_port.get().strip() or 104),
                 "mri_ae_title": self.var_mri_ae.get().strip(),
                 "retrieve_mode": self.var_ret_mode.get().strip().upper() or "C-GET",
-                "study_settle_seconds": float(self.var_settle.get().strip() or 180),
+                "study_settle_seconds": float(self.var_settle.get().strip() or 480),
                 "min_series_count": max(1, int(self.var_min_ser.get().strip() or 4)),
                 "auto_pull_enabled": bool(self.var_auto_pull.get()),
                 "rad_api_url": self.var_api_url.get().strip() or "https://api.rad-assistant.uz",
@@ -729,16 +732,24 @@ class BridgeApp(tk.Tk):
                     if mode == "C-MOVE":
                         self._log(f"📥 Qo‘lda C-MOVE so‘ralmoqda ({pid})...")
                         self._set_progress(5, f"📤 C-MOVE so‘ralmoqda ({pid})...")
-                        ok, msg = retrieve_study_cmove(
-                            cfg["mri_host"],
-                            int(cfg["mri_port"]),
-                            cfg["mri_ae_title"],
-                            cfg["ae_title"],
-                            cfg["ae_title"],
-                            uid,
-                            on_log=self._log,
-                            on_progress=self._set_progress,
-                        )
+                        ok = False
+                        msg = ""
+                        if self.receiver is not None:
+                            self.receiver.begin_cmove_pull(uid)
+                        try:
+                            ok, msg = retrieve_study_cmove(
+                                cfg["mri_host"],
+                                int(cfg["mri_port"]),
+                                cfg["mri_ae_title"],
+                                cfg["ae_title"],
+                                cfg["ae_title"],
+                                uid,
+                                on_log=self._log,
+                                on_progress=self._set_progress,
+                            )
+                        finally:
+                            if self.receiver is not None:
+                                self.receiver.end_cmove_pull(uid, ok)
                         self._log(msg if ok else f"❌ {msg}")
                         if not ok:
                             self._set_progress(0, f"❌ {msg[:80]}")
@@ -917,6 +928,8 @@ class BridgeApp(tk.Tk):
                         on_log=self._log,
                         on_progress=self._set_progress,
                         state_path=STATE_PATH,
+                        on_cmove_begin=self.receiver.begin_cmove_pull,
+                        on_cmove_end=self.receiver.end_cmove_pull,
                     )
                     self.puller.start()
                 self.btn_toggle.configure(text="⏹ Serverni to‘xtatish")

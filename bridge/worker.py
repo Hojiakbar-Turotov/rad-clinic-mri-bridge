@@ -86,7 +86,7 @@ def process_completed_study(
             while not ai_stop.is_set():
                 elapsed = int(time.monotonic() - ai_t0)
                 pct = min(94, 72 + step)
-                prog(pct, f"🧠 Gemini AI tahlil qilmoqda va Telegramga yubormoqda... ({elapsed}s)")
+                prog(pct, f"🧠 Neo AI tahlil qilmoqda va Telegramga yubormoqda... ({elapsed}s)")
                 step += 1
                 ai_stop.wait(2.0)
 

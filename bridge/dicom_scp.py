@@ -42,6 +42,8 @@ def _safe_name(val: str, fallback: str = "study") -> str:
 class StudyIdleTracker:
     """Groups incoming DICOM slices by StudyInstanceUID and fires callback once idle."""
 
+    MAX_PIN_SECONDS = 600.0
+
     def __init__(
         self,
         idle_timeout_seconds: float,
@@ -57,8 +59,23 @@ class StudyIdleTracker:
         self._dispatched_lock = threading.Lock()
         self._recent_dispatched: dict[str, float] = {}
         self._active: dict[str, dict[str, Any]] = {}
+        self._pinned: dict[str, float] = {}
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def pin_study(self, study_uid: str) -> None:
+        """Prevent idle flush while an active C-MOVE transfer is in progress."""
+        with self._lock:
+            self._pinned[study_uid] = time.monotonic()
+
+    def unpin_study(self, study_uid: str) -> None:
+        """Release C-MOVE pin and refresh last_seen so full idle timeout runs afterward."""
+        now = time.monotonic()
+        with self._lock:
+            self._pinned.pop(study_uid, None)
+            entry = self._active.get(study_uid)
+            if entry is not None:
+                entry["last_seen"] = now
 
     def clear_dedup(self, study_uid: str) -> None:
         """Clear dedup entry so an explicit manual re-pull is processed immediately."""
@@ -107,10 +124,17 @@ class StudyIdleTracker:
         ready: list[dict[str, Any]] = []
         waiting_snapshot: list[tuple[str, float, int]] = []
         with self._lock:
+            expired_pins = [
+                uid
+                for uid, pin_ts in self._pinned.items()
+                if (now - pin_ts) >= self.MAX_PIN_SECONDS
+            ]
+            for uid in expired_pins:
+                self._pinned.pop(uid, None)
             done_keys = [
                 uid
                 for uid, entry in self._active.items()
-                if (now - entry["last_seen"]) >= self.idle_timeout_seconds
+                if uid not in self._pinned and (now - entry["last_seen"]) >= self.idle_timeout_seconds
             ]
             for uid in done_keys:
                 ready.append(self._active.pop(uid))
@@ -188,6 +212,15 @@ class DicomScpReceiver:
         with self._recv_lock:
             self._recv_counts.pop(study_uid, None)
             self._dedup_logged.discard(study_uid)
+
+    def begin_cmove_pull(self, study_uid: str) -> None:
+        """Clear dedup and pin study so C-STORE idle timeout never fires mid-C-MOVE."""
+        self.allow_study_repull(study_uid)
+        self.tracker.pin_study(study_uid)
+
+    def end_cmove_pull(self, study_uid: str, ok: bool = True) -> None:
+        """Unpin study after C-MOVE completes so full idle timeout runs before processing."""
+        self.tracker.unpin_study(study_uid)
 
     def _log(self, msg: str) -> None:
         self.on_log(msg)

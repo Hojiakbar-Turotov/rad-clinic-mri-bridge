@@ -16,7 +16,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from bridge.api_client import _build_multipart_stream
-from bridge.dicom_pull import StudyCompletionTracker
+from bridge.dicom_pull import StudyCompletionTracker, _is_non_diagnostic_series
 from bridge.dicom_scp import DicomScpReceiver, StudyIdleTracker
 from bridge.docx_report import build_bridge_report_docx
 from bridge.security import (
@@ -331,7 +331,135 @@ def main() -> int:
         assert pcts and pcts[-1] == 100, pcts
         assert pcts == sorted(pcts), f"Non-monotonic progress: {pcts}"
 
-    print("ALL RADCLINIC MRI BRIDGE V2.4 TESTS PASSED (CLAMP <=45MB, 2-PAGE UZ/RU DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL, LIVE PROGRESS)!")
+        # 12) v2.5.0 non-diagnostic series filter
+        assert _is_non_diagnostic_series("SR", "PhoenixZIPReport") is True
+        assert _is_non_diagnostic_series("MR", "localizer") is True
+        assert _is_non_diagnostic_series("MR", "AAhead_scout_MPR_sag") is True
+        assert _is_non_diagnostic_series("MR", "localizer_haste") is True
+        assert _is_non_diagnostic_series("SC", "Screenshot") is True
+        assert _is_non_diagnostic_series("MR", "t1_qtse_cor_p2_320") is False
+        assert _is_non_diagnostic_series("MR", "t2_tse_tra") is False
+        assert _is_non_diagnostic_series("MR", "ep2d_diff_3scan_trace_p2_TRACEW") is False
+
+        # 13) v2.5.0 StudyCompletionTracker blocks localizer/SR-only study & survives 410s contrast pause
+        tr25 = StudyCompletionTracker(
+            state_path=base / "processed_v25.json",
+            min_series_count=4,
+            study_settle_seconds=480.0,
+            fast_finish_seconds=90.0,
+            max_auto_repulls=1,
+        )
+        neck_early = {
+            "study_uid": "UID_NECK",
+            "patient_id": "3908499",
+            "study_date": "20261229",
+            "study_time": "085933",
+            "num_series": 5,
+            "num_instances": 15,
+            "mr_series": 4,
+            "diagnostic_mr_series": 1,
+            "mr_instances": 5,
+            "latest_series_time": "090823",
+        }
+        assert tr25.evaluate([neck_early], now_ts=1000.0)[0] == []
+        assert tr25.evaluate([neck_early], now_ts=1600.0)[0] == []  # 600s later, still only 1 diag series!
+
+        brain_pre = {
+            "study_uid": "UID_BRAIN",
+            "patient_id": "3913674",
+            "study_date": "20261229",
+            "study_time": "175829",
+            "num_series": 20,
+            "num_instances": 30,
+            "mr_series": 19,
+            "diagnostic_mr_series": 15,
+            "mr_instances": 22,
+            "latest_series_time": "182141",
+        }
+        assert tr25.evaluate([brain_pre], now_ts=2000.0)[0] == []
+        # 410s contrast pause (< 480s settle) must NOT pull early
+        assert tr25.evaluate([brain_pre], now_ts=2410.0)[0] == []
+        # Post-contrast series arrives -> timer resets
+        brain_post = {**brain_pre, "num_series": 21, "diagnostic_mr_series": 16, "mr_instances": 23, "latest_series_time": "182831"}
+        assert tr25.evaluate([brain_post], now_ts=2420.0)[0] == []
+        assert tr25.evaluate([brain_post], now_ts=2890.0)[0] == []  # 470s < 480s
+        # Scout-only next patient (diagnostic_mr_series=0) must NOT trigger fast-finish
+        next_scout = {
+            "study_uid": "UID_NEXT",
+            "patient_id": "NEXT1",
+            "study_date": "20261229",
+            "study_time": "183200",
+            "num_series": 3,
+            "num_instances": 10,
+            "mr_series": 2,
+            "diagnostic_mr_series": 0,
+            "mr_instances": 3,
+            "latest_series_time": "183210",
+        }
+        assert tr25.evaluate([brain_post, next_scout], now_ts=2600.0)[0] == []
+        # Next patient starts real diagnostic MR (>=1) -> fast-finish fires after >=90s stability
+        next_diag = {**next_scout, "num_series": 4, "diagnostic_mr_series": 1, "mr_instances": 4, "latest_series_time": "183400"}
+        assert tr25.evaluate([brain_post, next_diag], now_ts=2500.0)[0] == []  # 80s < 90s
+        r_ff25, _ = tr25.evaluate([brain_post, next_diag], now_ts=2515.0)  # 95s >= 90s
+        assert len(r_ff25) == 1 and r_ff25[0]["study_uid"] == "UID_BRAIN"
+
+        # 14) v2.5.0 delayed-growth 1-time auto-repull
+        tr_rp = StudyCompletionTracker(
+            state_path=base / "processed_rp.json",
+            min_series_count=4,
+            study_settle_seconds=10.0,
+            fast_finish_seconds=5.0,
+            max_auto_repulls=1,
+        )
+        base_st = {
+            "study_uid": "UID_RP",
+            "patient_id": "RP1",
+            "study_date": "20261229",
+            "study_time": "100000",
+            "num_series": 7,
+            "num_instances": 12,
+            "mr_series": 6,
+            "diagnostic_mr_series": 5,
+            "mr_instances": 8,
+            "latest_series_time": "100500",
+        }
+        tr_rp.mark_done("UID_RP", base_st)
+        # +1 diag series or SR only -> NO repull
+        plus_one = {**base_st, "num_series": 9, "diagnostic_mr_series": 6, "mr_instances": 9, "latest_series_time": "100800"}
+        assert tr_rp.is_candidate_for_series_check(plus_one) is True
+        assert tr_rp.evaluate([plus_one], now_ts=5000.0)[0] == []
+        assert tr_rp.evaluate([plus_one], now_ts=5100.0)[0] == []
+        # +2 diag series (5 -> 7) -> settles and triggers 1st auto-repull
+        plus_two = {**base_st, "num_series": 10, "diagnostic_mr_series": 7, "mr_instances": 10, "latest_series_time": "101000"}
+        assert tr_rp.evaluate([plus_two], now_ts=5200.0)[0] == []
+        r_rp1, _ = tr_rp.evaluate([plus_two], now_ts=5215.0)
+        assert len(r_rp1) == 1 and r_rp1[0]["study_uid"] == "UID_RP"
+        tr_rp.mark_done("UID_RP", plus_two)
+        # Subsequent growth (7 -> 10) must NOT trigger a 2nd auto-repull
+        plus_five = {**base_st, "num_series": 14, "diagnostic_mr_series": 10, "mr_instances": 14, "latest_series_time": "102000"}
+        assert tr_rp.is_candidate_for_series_check(plus_five) is False
+        assert tr_rp.evaluate([plus_five], now_ts=6000.0)[0] == []
+        assert tr_rp.evaluate([plus_five], now_ts=6200.0)[0] == []
+
+        # 15) v2.5.0 StudyIdleTracker pin_study / unpin_study during C-MOVE
+        pin_done: list[str] = []
+        pin_tracker = StudyIdleTracker(
+            idle_timeout_seconds=1.0,
+            on_study_complete=lambda _d, info: pin_done.append(info["study_uid"]),
+        )
+        pin_tracker.pin_study("UID_PIN")
+        assert pin_tracker.register_file("UID_PIN", base / "pin_dir", {"patient_id": "PIN"}) is True
+        time.sleep(1.15)
+        pin_tracker.flush_ready()
+        assert pin_done == [], f"Pinned study flushed prematurely: {pin_done}"
+        pin_tracker.unpin_study("UID_PIN")
+        pin_tracker.flush_ready()
+        assert pin_done == [], "Study should wait full idle timeout after unpin"
+        time.sleep(1.15)
+        pin_tracker.flush_ready()
+        assert pin_done == ["UID_PIN"], pin_done
+
+    print("ALL RADCLINIC MRI BRIDGE V2.5 TESTS PASSED (CLAMP <=45MB, 2-PAGE UZ/RU DOCX, SR/CT, DEDUP, DELIVERY, TRAY, PASSWORD, AUTO-PULL, DIAG FILTER, PIN, LIVE PROGRESS)!")
     return 0
 
 
